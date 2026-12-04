@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -117,6 +118,11 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 	}
 	if !strings.EqualFold(sessionProvider, canonicalProvider) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "provider does not match state"})
+		return
+	}
+	if canonicalProvider == "antigravity" && h.antigravityOAuthDisabled() {
+		SetOAuthSessionError(state, coreauth.ErrAntigravityOAuthDisabled.Error())
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": coreauth.ErrAntigravityOAuthDisabled.Error()})
 		return
 	}
 

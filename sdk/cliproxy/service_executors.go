@@ -384,6 +384,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		return
 	case "antigravity":
 		s.registerExecutor(executor.NewAntigravityExecutor(cfg))
+	case "agy-pool":
+		s.registerExecutor(executor.NewAgyPoolExecutor(cfg))
 	case "claude":
 		if existing, found := s.ownedExecutor("claude"); found {
 			if previous, ok := existing.(*executor.ClaudeExecutor); ok {

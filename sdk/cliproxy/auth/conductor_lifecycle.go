@@ -177,6 +177,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	if auth == nil {
 		return nil, nil
 	}
+	if m.refusesAuth(auth) {
+		return nil, ErrAntigravityOAuthDisabled
+	}
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, fmt.Errorf("register auth: %w", errWeight)
@@ -252,6 +255,10 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	if m.authEpochs[auth.ID] != auth.RegistrationEpoch {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
+	}
+	if m.refusesAuth(auth) {
+		m.mu.Unlock()
+		return nil, ErrAntigravityOAuthDisabled
 	}
 	if m.oauthModelAlias.Load() != aliasTableBeforeSave {
 		cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
@@ -373,6 +380,9 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 func (m *Manager) updateInternalWithStatus(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (*Auth, bool, bool, error) {
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, nil
+	}
+	if m.refusesAuth(auth) {
+		return nil, false, false, ErrAntigravityOAuthDisabled
 	}
 	releaseMutation, errMutation := m.lockAuthMutationContext(ctx, auth.ID)
 	if errMutation != nil {
@@ -771,6 +781,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.mu.Unlock()
 		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
+	if m.refusesAuth(auth) {
+		m.mu.Unlock()
+		return nil, false, false, false, ErrAntigravityOAuthDisabled
+	}
 	mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
 	if m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) {
 		cooldownStateChanged = true
@@ -1012,7 +1026,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		NormalizeCredentialMetadata(auth.Metadata)
-		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
+		if errWeight := ValidateAuthWeight(auth); errWeight != nil || m.refusesAuth(auth) {
 			continue
 		}
 		auth.EnsureIndex()

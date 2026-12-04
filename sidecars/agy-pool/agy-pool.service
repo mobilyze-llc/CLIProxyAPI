@@ -1,0 +1,20 @@
+[Unit]
+Description=agy ACP pool for CLIProxyAPI on loopback
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/agy-pool
+Environment=AGY_POOL_PORT=8321
+Environment=AGY_BIN=%h/.local/share/mise/installs/antigravity-cli/1.5.24/antigravity
+Environment=AGY_POOL_PROFILES_DIR=%h/.local/share/agy-pool/profiles
+Environment=AGY_POOL_ACCOUNTS=elitman=elitman@gmail.com,helium=helium@gmail.com
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/node %h/services/agy-pool/server.ts
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
