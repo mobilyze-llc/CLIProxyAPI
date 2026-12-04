@@ -177,6 +177,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	if auth == nil {
 		return nil, nil
 	}
+	if m.refusesAuth(auth) {
+		return nil, ErrAntigravityOAuthDisabled
+	}
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, fmt.Errorf("register auth: %w", errWeight)
@@ -373,6 +376,9 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 func (m *Manager) updateInternalWithStatus(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (*Auth, bool, bool, error) {
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, nil
+	}
+	if m.refusesAuth(auth) {
+		return nil, false, false, ErrAntigravityOAuthDisabled
 	}
 	releaseMutation, errMutation := m.lockAuthMutationContext(ctx, auth.ID)
 	if errMutation != nil {
@@ -1012,7 +1018,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		NormalizeCredentialMetadata(auth.Metadata)
-		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
+		if errWeight := ValidateAuthWeight(auth); errWeight != nil || m.refusesAuth(auth) {
 			continue
 		}
 		auth.EnsureIndex()

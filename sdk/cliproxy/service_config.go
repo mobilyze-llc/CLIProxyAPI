@@ -297,6 +297,9 @@ func (s *Service) applyManagerConfig(ctx context.Context, commit configCommit) b
 	if !s.coreManager.ApplyConfigWithCooldownStateStore(ctx, commit.cfg, store) {
 		return false
 	}
+	for _, id := range s.coreManager.RefusedAuthIDs() {
+		s.applyCoreAuthRemoval(ctx, id)
+	}
 	s.coreManager.SetOAuthModelAlias(commit.cfg.OAuthModelAlias)
 	return true
 }

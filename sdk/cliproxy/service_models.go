@@ -125,6 +125,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "aistudio":
 		models = registry.GetAIStudioModels()
+	case "agy-pool":
+		models = registry.GetAgyPoolModels()
 	case "antigravity":
 		if !(cfg != nil && cfg.Home.Enabled) {
 			expectedRegEpoch := GlobalModelRegistry().ClientRegistrationEpoch(a.ID)

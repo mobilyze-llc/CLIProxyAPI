@@ -155,6 +155,9 @@ type Config struct {
 	// Antigravity configures provider-wide Antigravity request behavior.
 	Antigravity AntigravityConfig `yaml:"antigravity" json:"antigravity"`
 
+	// AgyPool routes agy-pool auths to the local agy ACP sidecar.
+	AgyPool AgyPoolConfig `yaml:"agy-pool" json:"agy-pool"`
+
 	// Devin configures provider-wide Devin request behavior.
 	Devin DevinConfig `yaml:"devin" json:"devin"`
 
