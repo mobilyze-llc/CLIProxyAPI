@@ -475,6 +475,19 @@ test('returns 502 when generate_image fails with a sandbox error that mentions b
   assert.equal(response.status, 502);
 });
 
+test('returns 502 when generate_image fails without explicit safety refusal wording', async () => {
+  for (const text of ['CANTGEN', 'SANDBOXPOLICY']) {
+    const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text }));
+    assert.equal(response.status, 502, text);
+  }
+});
+
+test('returns IMAGE_SAFETY with HTTP 200 when the prompt stops with a refusal', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'STOPREFUSAL' }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).candidates[0].finishReason, 'IMAGE_SAFETY');
+});
+
 const quotaFailure = {
   '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
   violations: [
@@ -581,4 +594,21 @@ test('the image worker allows only generate_image permission requests', async ()
   const choice = (name: string) => entries.find((entry) => entry.id === `${sessionId}:${name}`)?.result?.outcome?.optionId;
   assert.equal(choice('run_command'), 'reject-once');
   assert.equal(choice('generate_image'), 'allow-once');
+});
+
+test('the image worker rejects a non-generate_image tool whose title names generate_image', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'MISNAMED' }));
+  assert.equal(response.status, 200);
+  const entries = await logged();
+  const sessionId = entries.findLast((entry) => entry.method === 'session/prompt')?.params?.sessionId;
+  const choice = (name: string) => entries.find((entry) => entry.id === `${sessionId}:${name}`)?.result?.outcome?.optionId;
+  assert.equal(choice('misnamed'), 'reject-once');
+  assert.equal(choice('generate_image'), 'allow-once');
+});
+
+test('the image worker allows a title-only generate_image permission request', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'TITLEONLY' }));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
 });

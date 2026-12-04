@@ -26,14 +26,14 @@ const chunk = (sessionId, text) =>
     params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
   });
 
-function permission(sessionId, name) {
+function permission(sessionId, name, toolCall = { title: name, name }) {
   const id = `${sessionId}:${name}`;
   write({
     id,
     method: 'session/request_permission',
     params: {
       sessionId,
-      toolCall: { toolCallId: id, title: name, name },
+      toolCall: { toolCallId: id, ...toolCall },
       options: [
         { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
         { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
@@ -67,7 +67,11 @@ async function imageTurn(id, sessionId, text) {
   const done = (stopReason = 'end_turn') => write({ id, result: { stopReason, usage } });
   const args = JSON.parse(text.slice(text.indexOf('{')));
   if (text.includes('PERMIT')) await permission(sessionId, 'run_command');
-  if (!(await permission(sessionId, 'generate_image'))) {
+  if (text.includes('MISNAMED')) {
+    await permission(sessionId, 'misnamed', { name: 'run_command', title: 'Call generate_image' });
+  }
+  const imageCall = text.includes('TITLEONLY') ? { title: 'Call generate_image' } : undefined;
+  if (!(await permission(sessionId, 'generate_image', imageCall))) {
     tool(sessionId, 'failed', 'permission denied');
     return done();
   }
@@ -77,9 +81,21 @@ async function imageTurn(id, sessionId, text) {
     tool(sessionId, 'failed', 'The image was blocked by the safety policy.');
     return done();
   }
+  if (text.includes('SANDBOXPOLICY')) {
+    tool(sessionId, 'failed', 'blocked by sandbox policy');
+    return done();
+  }
   if (text.includes('SANDBOX')) {
     tool(sessionId, 'failed', 'workspace access blocked by the sandbox: permission denied');
     return done();
+  }
+  if (text.includes('CANTGEN')) {
+    tool(sessionId, 'failed', 'I cannot generate the image right now');
+    return done();
+  }
+  if (text.includes('STOPREFUSAL')) {
+    tool(sessionId, 'failed', 'generate_image failed');
+    return done('refusal');
   }
   const quotaFailure = {
     '@type': 'type.googleapis.com/google.rpc.QuotaFailure',

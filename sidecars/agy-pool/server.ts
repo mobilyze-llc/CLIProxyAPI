@@ -971,7 +971,7 @@ function quotaFailures(value: Json | undefined): JsonObject[] {
 const quotaPattern = /RESOURCE_EXHAUSTED|\b429\b|quota/iu;
 
 const imageRefusal =
-  /IMAGE_SAFETY|content safety|safety (?:polic(?:y|ies)|filters?)|content polic(?:y|ies)|prohibited content|violates?\b.*\bpolic(?:y|ies)|cannot generate\b.*\bimage|refused? to generate|blocked by\b.*\b(?:safety|content|policy)/iu;
+  /IMAGE_SAFETY|content safety|safety (?:polic(?:y|ies)|filters?)|content polic(?:y|ies)|prohibited content|violates?\b.*\b(?:safety|content)\b.*\bpolic(?:y|ies)|refused? to generate|blocked by\b.*\b(?:safety|content)\b/iu;
 
 const imageFile = /\.(jpe?g|png|webp)$/iu;
 
@@ -1087,10 +1087,8 @@ async function generateImage(
 
 const allowsImageTool = (params: JsonObject) => {
   const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
-  return (
-    toolCall.name === 'generate_image' ||
-    (typeof toolCall.title === 'string' && /\bgenerate_image\b/u.test(toolCall.title))
-  );
+  if (typeof toolCall.name === 'string') return toolCall.name === 'generate_image';
+  return toolCall.name === undefined && typeof toolCall.title === 'string' && /\bgenerate_image\b/u.test(toolCall.title);
 };
 
 export async function startPool(config: PoolConfig) {
