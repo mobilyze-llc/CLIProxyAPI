@@ -54,8 +54,8 @@ func TestGetAgyPoolModels(t *testing.T) {
 		if model == nil {
 			t.Fatalf("missing %s", id)
 		}
-		if model.Thinking != nil || !reflect.DeepEqual(model.SupportedOutputModalities, []string{"TEXT", "IMAGE"}) {
-			t.Fatalf("%s thinking/output = %v / %v, want nil / [TEXT IMAGE]", id, model.Thinking, model.SupportedOutputModalities)
+		if model.Thinking != nil || !reflect.DeepEqual(model.SupportedOutputModalities, []string{"IMAGE"}) {
+			t.Fatalf("%s thinking/output = %v / %v, want nil / [IMAGE]", id, model.Thinking, model.SupportedOutputModalities)
 		}
 		if model.OutputTokenLimit != 65536 || model.InputTokenLimit != 1048576 || model.Type != "gemini" || model.OwnedBy != "google" {
 			t.Fatalf("%s = %+v", id, model)

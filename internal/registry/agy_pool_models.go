@@ -30,7 +30,7 @@ func GetAgyPoolModels() []*ModelInfo {
 	}
 	for _, image := range agyPoolImageModels {
 		model := agyPoolModel(image.id, image.name, 65536)
-		model.SupportedOutputModalities = []string{"TEXT", "IMAGE"}
+		model.SupportedOutputModalities = []string{"IMAGE"}
 		models = append(models, model)
 	}
 	return models

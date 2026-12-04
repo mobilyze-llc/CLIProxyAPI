@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -35,7 +35,9 @@ function permission(sessionId, name) {
       sessionId,
       toolCall: { toolCallId: id, title: name, name },
       options: [
+        { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
         { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+        { optionId: 'reject-always', kind: 'reject_always', name: 'Always reject' },
         { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
       ],
     },
@@ -75,6 +77,36 @@ async function imageTurn(id, sessionId, text) {
     tool(sessionId, 'failed', 'The image was blocked by the safety policy.');
     return done();
   }
+  if (text.includes('SANDBOX')) {
+    tool(sessionId, 'failed', 'workspace access blocked by the sandbox: permission denied');
+    return done();
+  }
+  const quotaFailure = {
+    '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+    violations: [
+      {
+        quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+        quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
+      },
+    ],
+  };
+  if (text.includes('RAWQUOTA')) {
+    tool(sessionId, 'failed', 'generate_image failed', {
+      rawOutput: {
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '42s' }],
+        },
+      },
+    });
+    return done();
+  }
+  if (text.includes('TEXTQUOTA')) {
+    const payload = { error: { details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '7s' }] } };
+    tool(sessionId, 'failed', `generate_image failed: ${JSON.stringify(payload)} (see logs)`);
+    return done();
+  }
   if (text.includes('IMAGEQUOTA')) {
     tool(sessionId, 'failed', 'RESOURCE_EXHAUSTED: quota exhausted, retry in 42s');
     return done();
@@ -88,6 +120,22 @@ async function imageTurn(id, sessionId, text) {
     writeFileSync(outside, png);
     symlinkSync(outside, join(brain, `${args.image_name}_1.png`));
     tool(sessionId, 'completed', `Generated image is saved at ${join(brain, '..', '..', '..', '..', 'outside.png')}`);
+    return done();
+  }
+  if (text.includes('LINKEDSESSION')) {
+    const outside = join(process.env.HOME, `outside-${sessionId}`);
+    mkdirSync(outside, { recursive: true });
+    const path = join(outside, `${args.image_name}_1.png`);
+    writeFileSync(path, png);
+    rmSync(brain, { recursive: true, force: true });
+    symlinkSync(outside, brain);
+    tool(sessionId, 'completed', `Generated image is saved at ${join(brain, `${args.image_name}_1.png`)}`);
+    return done();
+  }
+  if (text.includes('DIRIMAGE')) {
+    mkdirSync(join(brain, `${args.image_name}_0.png`));
+    writeFileSync(join(brain, 'other.png'), png);
+    tool(sessionId, 'completed', 'done');
     return done();
   }
   const extension = text.includes('JPEG') ? 'jpg' : 'png';

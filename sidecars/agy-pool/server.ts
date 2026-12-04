@@ -79,10 +79,12 @@ export type RetryHint = { retryDelay: string; retryAfter: number };
 class HttpError extends Error {
   status: number;
   retry?: RetryHint;
-  constructor(status: number, message: string, retry?: RetryHint) {
+  details: JsonObject[];
+  constructor(status: number, message: string, retry?: RetryHint, details: JsonObject[] = []) {
     super(message);
     this.status = status;
     this.retry = retry;
+    this.details = details;
   }
 }
 
@@ -327,9 +329,11 @@ class Worker {
       const params = isRecord(message.params) ? message.params : {};
       const options = Array.isArray(params.options) ? params.options : [];
       const kind = this.allowPermission(params) ? 'allow' : 'reject';
-      const choice = options.find(
-        (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith(kind),
-      );
+      const choice =
+        options.find((option) => isRecord(option) && option.kind === `${kind}_once`) ??
+        options.find(
+          (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith(kind),
+        );
       reply.result = {
         outcome:
           isRecord(choice) && typeof choice.optionId === 'string'
@@ -773,10 +777,13 @@ function sendError(response: ServerResponse, error: HttpError) {
     message: error.message,
     status: statusNames[error.status] ?? 'INTERNAL',
   };
+  const details: JsonObject[] = [];
   if (error.retry !== undefined) {
     headers['retry-after'] = String(error.retry.retryAfter);
-    body.details = [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: error.retry.retryDelay }];
+    details.push({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: error.retry.retryDelay });
   }
+  details.push(...error.details);
+  if (details.length > 0) body.details = details;
   send(response, error.status, { error: body }, headers);
 }
 
@@ -937,23 +944,56 @@ const stringLeaves = (value: Json | undefined): string[] => {
   return isRecord(value) ? Object.values(value).flatMap(stringLeaves) : [];
 };
 
+const quotaFailureType = 'type.googleapis.com/google.rpc.QuotaFailure';
+
+function embeddedJson(text: string): Json | undefined {
+  const start = text.search(/[[{]/u);
+  const end = Math.max(text.lastIndexOf('}'), text.lastIndexOf(']'));
+  if (start < 0 || end < start) return undefined;
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as Json;
+  } catch {
+    return undefined;
+  }
+}
+
+function quotaFailures(value: Json | undefined): JsonObject[] {
+  if (typeof value === 'string') {
+    const parsed = embeddedJson(value);
+    return parsed === undefined ? [] : quotaFailures(parsed);
+  }
+  if (Array.isArray(value)) return value.flatMap(quotaFailures);
+  if (!isRecord(value)) return [];
+  if (value['@type'] === quotaFailureType) return [value];
+  return Object.values(value).flatMap(quotaFailures);
+}
+
+const quotaPattern = /RESOURCE_EXHAUSTED|\b429\b|quota/iu;
+
+const imageRefusal =
+  /IMAGE_SAFETY|content safety|safety (?:polic(?:y|ies)|filters?)|content polic(?:y|ies)|prohibited content|violates?\b.*\bpolic(?:y|ies)|cannot generate\b.*\bimage|refused? to generate|blocked by\b.*\b(?:safety|content|policy)/iu;
+
 const imageFile = /\.(jpe?g|png|webp)$/iu;
 
-async function generatedImage(brainDir: string, saved: string[], imageName: string) {
-  const root = await realpath(brainDir).catch(() => undefined);
-  if (root === undefined) return undefined;
+async function generatedImage(home: string, sessionId: string, saved: string[], imageName: string) {
+  const brain = join(home, '.gemini', 'antigravity-cli', 'brain');
+  const brainRoot = await realpath(brain).catch(() => undefined);
+  const root = await realpath(join(brain, sessionId)).catch(() => undefined);
+  if (brainRoot === undefined || root === undefined || root !== join(brainRoot, sessionId)) return undefined;
   const inside = async (path: string) => {
     const real = await realpath(path).catch(() => undefined);
-    return real !== undefined && real.startsWith(root + sep) && imageFile.test(real) ? real : undefined;
+    if (real === undefined || !real.startsWith(root + sep) || !imageFile.test(real)) return undefined;
+    const info = await stat(real);
+    return info.isFile() ? { real, mtime: info.mtimeMs } : undefined;
   };
   for (const path of saved) {
-    const real = await inside(path);
-    if (real !== undefined) return real;
+    const found = await inside(path);
+    if (found !== undefined) return found.real;
   }
   const found = [];
   for (const name of await readdir(root)) {
-    const real = await inside(join(root, name));
-    if (real !== undefined) found.push({ real, named: name.startsWith(imageName), mtime: (await stat(real)).mtimeMs });
+    const image = await inside(join(root, name));
+    if (image !== undefined) found.push({ ...image, named: name.startsWith(imageName) });
   }
   found.sort((left, right) => Number(right.named) - Number(left.named) || right.mtime - left.mtime);
   return found[0]?.real;
@@ -979,7 +1019,6 @@ async function generateImage(
   const requestId = randomUUID();
   const imageName = `out_${requestId.slice(0, 8)}`;
   const inputDir = join(worker.workspace, '.agy-pool-inputs', requestId);
-  const brainDir = join(worker.home, '.gemini', 'antigravity-cli', 'brain', sessionId);
   let body: JsonObject;
   try {
     const imagePaths = turn.images.map((image, index) => {
@@ -990,6 +1029,7 @@ async function generateImage(
     await Promise.all(
       turn.images.map((image, index) => writeFile(imagePaths[index] ?? '', Buffer.from(image.data, 'base64'))),
     );
+    if (cancelled()) return;
     const args = {
       prompt: turn.prompt,
       image_name: imageName,
@@ -998,7 +1038,8 @@ async function generateImage(
     };
     const notes: string[] = [];
     const saved: string[] = [];
-    let quota: string | undefined;
+    let quota: { message: string; text: string } | undefined;
+    const failures = new Map<string, JsonObject>();
     const result = await worker.prompt(
       sessionId,
       [{ type: 'text', text: `Call generate_image once with these arguments, then call finish:\n${JSON.stringify(args)}` }],
@@ -1007,21 +1048,27 @@ async function generateImage(
         if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
         const output = [...stringLeaves(update.content), ...stringLeaves(update.rawOutput)].join('\n');
         notes.push(output);
-        if (update.status === 'failed' && /RESOURCE_EXHAUSTED|\b429\b|quota/iu.test(output)) quota = output;
+        const text = [output, JSON.stringify(update.rawOutput ?? null), JSON.stringify(update.content ?? null)].join('\n');
+        if (update.status === 'failed' && quotaPattern.test(text)) {
+          quota = { message: output.trim() === '' ? 'generate_image hit a quota limit' : output, text };
+          for (const failure of [...quotaFailures(update.rawOutput), ...quotaFailures(update.content)]) {
+            failures.set(JSON.stringify(failure), failure);
+          }
+        }
         for (const [, path] of output.matchAll(/saved at (\S+\.(?:jpe?g|png|webp))/giu)) saved.push(path ?? '');
         for (const location of Array.isArray(update.locations) ? update.locations : []) {
           if (isRecord(location) && typeof location.path === 'string') saved.push(location.path);
         }
       },
     );
-    const path = await generatedImage(brainDir, saved, imageName);
+    const path = await generatedImage(worker.home, sessionId, saved, imageName);
     if (path !== undefined) {
       const data = await readFile(path);
       const part = { inlineData: { mimeType: imageMimeType(data, path), data: data.toString('base64') } };
       body = imageResponse(urlModel, [part], 'STOP', result);
     } else if (quota !== undefined) {
-      throw new HttpError(429, quota, retryHint(quota));
-    } else if (result.stopReason === 'refusal' || /safety|policy|refus|prohibited|blocked/iu.test(notes.join('\n'))) {
+      throw new HttpError(429, quota.message, retryHint(quota.text), [...failures.values()]);
+    } else if (result.stopReason === 'refusal' || imageRefusal.test(notes.join('\n'))) {
       body = imageResponse(urlModel, [], 'IMAGE_SAFETY', result);
     } else {
       throw new HttpError(502, 'generate_image produced no image');
