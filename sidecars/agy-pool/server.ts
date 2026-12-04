@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type PoolConfig = {
@@ -18,6 +19,7 @@ type Block = { type: 'text'; text: string } | { type: 'image'; mimeType: string;
 type Turn = { model: string; blocks: Block[]; json: boolean; schema?: Json; stops: string[] };
 type Usage = { inputTokens: number; outputTokens: number; thoughtTokens: number; totalTokens: number };
 type PromptResult = { stopReason: string; usage: Usage };
+type ImageTurn = { prompt: string; aspectRatio: string; images: { mimeType: string; data: string }[] };
 
 const agentDefinition = `---
 name: wandermuse
@@ -31,6 +33,26 @@ tools: [finish]
 
 Answer the request.
 `;
+
+const imageAgentDefinition = `---
+name: wandermuse-image
+description: Generates one image.
+mainAgent: true
+subagent: false
+tools: [generate_image, finish]
+---
+
+# Wandermuse image
+
+Call generate_image once with exactly the prompt, image_name, aspect_ratio and image_paths in the request.
+Then call finish. Do not rewrite the prompt and do not retry.
+`;
+
+const imageModelIds = ['gemini-3.1-flash-image', 'gemini-nano-banana-2.1', 'gemini-3-pro-image-preview'];
+
+const imageOrchestratorModel = 'gemini-4-hydrogen-low';
+
+const aspectRatios = ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'];
 
 const families: Record<string, { levels: string[]; fallback: string }> = {
   'gemini-4-hydrogen': { levels: ['low', 'medium', 'high', 'xhigh'], fallback: 'low' },
@@ -57,10 +79,12 @@ export type RetryHint = { retryDelay: string; retryAfter: number };
 class HttpError extends Error {
   status: number;
   retry?: RetryHint;
-  constructor(status: number, message: string, retry?: RetryHint) {
+  details: JsonObject[];
+  constructor(status: number, message: string, retry?: RetryHint, details: JsonObject[] = []) {
     super(message);
     this.status = status;
     this.retry = retry;
+    this.details = details;
   }
 }
 
@@ -149,6 +173,8 @@ class Worker {
   readonly home: string;
   readonly workspace: string;
   readonly bin: string;
+  readonly agent: string;
+  readonly allowPermission: (params: JsonObject) => boolean;
   ready: Promise<void> = Promise.resolve();
   isReady = false;
   restarts = 0;
@@ -159,10 +185,18 @@ class Worker {
   private stopped = false;
   private startupFailures = 0;
 
-  constructor(bin: string, email: string, home: string) {
+  constructor(
+    bin: string,
+    email: string,
+    home: string,
+    agent: string,
+    allowPermission: (params: JsonObject) => boolean = () => false,
+  ) {
     this.bin = bin;
     this.email = email;
     this.home = home;
+    this.agent = agent;
+    this.allowPermission = allowPermission;
     this.workspace = join(home, 'workspace');
   }
 
@@ -173,7 +207,7 @@ class Worker {
         'acp',
         '--sandbox',
         '--agent',
-        'wandermuse',
+        this.agent,
         '--include-default-customizations=false',
         '--disable-telemetry',
       ],
@@ -236,8 +270,14 @@ class Worker {
     this.child?.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
   }
 
-  async prompt(sessionId: string, prompt: Block[], onText: (text: string) => void) {
+  async prompt(
+    sessionId: string,
+    prompt: Block[],
+    onText: (text: string) => void,
+    onUpdate: (update: JsonObject) => void = () => undefined,
+  ) {
     this.listeners.set(sessionId, (update) => {
+      onUpdate(update);
       const content = update.content;
       if (
         update.sessionUpdate === 'agent_message_chunk' &&
@@ -286,14 +326,18 @@ class Worker {
   private answerAgentRequest(child: ChildProcessWithoutNullStreams, message: JsonObject) {
     const reply: JsonObject = { jsonrpc: '2.0', id: message.id ?? null };
     if (message.method === 'session/request_permission') {
-      const options = isRecord(message.params) && Array.isArray(message.params.options) ? message.params.options : [];
-      const reject = options.find(
-        (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith('reject'),
-      );
+      const params = isRecord(message.params) ? message.params : {};
+      const options = Array.isArray(params.options) ? params.options : [];
+      const kind = this.allowPermission(params) ? 'allow' : 'reject';
+      const choice =
+        options.find((option) => isRecord(option) && option.kind === `${kind}_once`) ??
+        options.find(
+          (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith(kind),
+        );
       reply.result = {
         outcome:
-          isRecord(reject) && typeof reject.optionId === 'string'
-            ? { outcome: 'selected', optionId: reject.optionId }
+          isRecord(choice) && typeof choice.optionId === 'string'
+            ? { outcome: 'selected', optionId: choice.optionId }
             : { outcome: 'cancelled' },
       };
     } else {
@@ -566,6 +610,82 @@ export function translate(body: unknown, urlModel: string): Turn {
   return { model, blocks, json, schema, stops };
 }
 
+export function snapAspectRatio(value: Json | undefined): string {
+  if (value === undefined) return '1:1';
+  const match = typeof value === 'string' ? /^(\d+):(\d+)$/u.exec(value) : null;
+  const ratio = Number(match?.[1]) / Number(match?.[2]);
+  if (typeof value !== 'string' || !(ratio > 0 && Number.isFinite(ratio))) {
+    throw new HttpError(400, `aspectRatio ${JSON.stringify(value)} is not two positive integers W:H`);
+  }
+  if (aspectRatios.includes(value)) return value;
+  const distance = (each: string) => {
+    const [width, height] = each.split(':').map(Number);
+    return Math.abs(Math.log((width ?? 1) / (height ?? 1) / ratio));
+  };
+  return aspectRatios.reduce((best, each) => (distance(each) < distance(best) ? each : best));
+}
+
+export function translateImage(body: unknown): ImageTurn {
+  if (!isRecord(body)) throw new HttpError(400, 'the request body is not a JSON object');
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    throw new HttpError(400, 'agy-pool does not support tool declarations');
+  }
+  const generationConfig = field(body, 'generationConfig');
+  const config = isRecord(generationConfig) ? generationConfig : {};
+  const modalities = field(config, 'responseModalities');
+  if (modalities !== undefined) {
+    const names = Array.isArray(modalities) ? modalities.map((each) => String(each).toUpperCase()) : [];
+    if (!names.includes('IMAGE') || names.some((name) => name !== 'IMAGE' && name !== 'TEXT')) {
+      throw new HttpError(400, 'image models need responseModalities with IMAGE and optionally TEXT');
+    }
+  }
+  const candidateCount = field(config, 'candidateCount');
+  if (typeof candidateCount === 'number' && candidateCount > 1) {
+    throw new HttpError(400, 'agy-pool returns one candidate');
+  }
+  if (
+    (field(config, 'responseJsonSchema') ?? field(config, 'responseSchema')) !== undefined ||
+    field(config, 'responseMimeType') === 'application/json'
+  ) {
+    throw new HttpError(400, 'image models do not return JSON');
+  }
+  const imageConfig = field(config, 'imageConfig');
+  const aspectRatio = snapAspectRatio(isRecord(imageConfig) ? field(imageConfig, 'aspectRatio') : undefined);
+  const texts = partsOf(field(body, 'systemInstruction')).map((part) =>
+    isRecord(part) && typeof part.text === 'string' ? part.text : '',
+  );
+  const images: ImageTurn['images'] = [];
+  const contents = Array.isArray(body.contents) ? body.contents : [];
+  for (const content of contents) {
+    const role = isRecord(content) && typeof content.role === 'string' ? content.role : 'user';
+    if (role !== 'user' && role !== 'model') throw new HttpError(400, `agy-pool does not support role ${role}`);
+    for (const part of partsOf(content)) {
+      if (!isRecord(part)) throw new HttpError(400, 'a content part is not an object');
+      const inline = field(part, 'inlineData');
+      if (typeof part.text === 'string') {
+        if (part.thought !== true) texts.push(part.text);
+      } else if (isRecord(inline)) {
+        const mimeType = field(inline, 'mimeType');
+        if (
+          typeof mimeType !== 'string' ||
+          !mimeType.startsWith('image/') ||
+          typeof inline.data !== 'string' ||
+          !/^[A-Za-z0-9+/]+={0,2}$/u.test(inline.data)
+        ) {
+          throw new HttpError(400, 'agy-pool accepts only base64 image inline data');
+        }
+        images.push({ mimeType, data: inline.data });
+      } else {
+        throw new HttpError(400, `agy-pool does not support part ${Object.keys(part).join(', ')}`);
+      }
+    }
+  }
+  const prompt = texts.join('\n').trim();
+  if (prompt === '') throw new HttpError(400, 'the request has no prompt text');
+  if (images.length > 3) throw new HttpError(400, 'generate_image takes at most 3 reference images');
+  return { prompt, aspectRatio, images };
+}
+
 export class StopFilter {
   stopped = false;
   private held = '';
@@ -629,6 +749,13 @@ function geminiResponse(model: string, text: string | undefined, result?: Prompt
   return out;
 }
 
+function imageResponse(model: string, parts: Json[], finishReason: string, result: PromptResult): JsonObject {
+  return {
+    ...geminiResponse(model, undefined, result),
+    candidates: [{ content: { role: 'model', parts }, index: 0, finishReason }],
+  };
+}
+
 const statusNames: Record<number, string> = {
   400: 'INVALID_ARGUMENT',
   401: 'UNAUTHENTICATED',
@@ -650,10 +777,13 @@ function sendError(response: ServerResponse, error: HttpError) {
     message: error.message,
     status: statusNames[error.status] ?? 'INTERNAL',
   };
+  const details: JsonObject[] = [];
   if (error.retry !== undefined) {
     headers['retry-after'] = String(error.retry.retryAfter);
-    body.details = [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: error.retry.retryDelay }];
+    details.push({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: error.retry.retryDelay });
   }
+  details.push(...error.details);
+  if (details.length > 0) body.details = details;
   send(response, error.status, { error: body }, headers);
 }
 
@@ -690,7 +820,8 @@ async function generate(
   urlModel: string,
   stream: boolean,
 ) {
-  const turn = translate(await readJson(request), urlModel);
+  const body = await readJson(request);
+  const turn = imageModelIds.includes(urlModel) ? translateImage(body) : translate(body, urlModel);
   let sessionId: string | undefined;
   let cancelled = response.destroyed;
   response.on('close', () => {
@@ -706,9 +837,11 @@ async function generate(
     if (typeof id !== 'string' || !sessionIdPattern.test(id)) throw new Error('agy acp returned no session ID');
     sessionId = id;
     if (cancelled) return;
-    await worker.call('session/set_model', { sessionId, modelId: turn.model });
+    const modelId = 'aspectRatio' in turn ? imageOrchestratorModel : turn.model;
+    await worker.call('session/set_model', { sessionId, modelId });
     if (cancelled) return;
-    if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
+    if ('aspectRatio' in turn) await generateImage(worker, response, sessionId, turn, urlModel, stream, () => cancelled);
+    else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
     else await plain(worker, response, sessionId, turn, stream, () => cancelled);
   } catch (error) {
     if (cancelled) return;
@@ -805,26 +938,187 @@ async function structured(
   response.end(sse(body));
 }
 
+const stringLeaves = (value: Json | undefined): string[] => {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(stringLeaves);
+  return isRecord(value) ? Object.values(value).flatMap(stringLeaves) : [];
+};
+
+const quotaFailureType = 'type.googleapis.com/google.rpc.QuotaFailure';
+
+function embeddedJson(text: string): Json | undefined {
+  const start = text.search(/[[{]/u);
+  const end = Math.max(text.lastIndexOf('}'), text.lastIndexOf(']'));
+  if (start < 0 || end < start) return undefined;
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as Json;
+  } catch {
+    return undefined;
+  }
+}
+
+function quotaFailures(value: Json | undefined): JsonObject[] {
+  if (typeof value === 'string') {
+    const parsed = embeddedJson(value);
+    return parsed === undefined ? [] : quotaFailures(parsed);
+  }
+  if (Array.isArray(value)) return value.flatMap(quotaFailures);
+  if (!isRecord(value)) return [];
+  if (value['@type'] === quotaFailureType) return [value];
+  return Object.values(value).flatMap(quotaFailures);
+}
+
+const quotaPattern = /RESOURCE_EXHAUSTED|\b429\b|quota/iu;
+
+const imageRefusal =
+  /IMAGE_SAFETY|content safety|safety (?:polic(?:y|ies)|filters?)|content polic(?:y|ies)|prohibited content|violates?\b.*\b(?:safety|content)\b.*\bpolic(?:y|ies)|refused? to generate|blocked by\b.*\b(?:safety|content)\b/iu;
+
+const imageFile = /\.(jpe?g|png|webp)$/iu;
+
+async function generatedImage(home: string, sessionId: string, saved: string[], imageName: string) {
+  const brain = join(home, '.gemini', 'antigravity-cli', 'brain');
+  const brainRoot = await realpath(brain).catch(() => undefined);
+  const root = await realpath(join(brain, sessionId)).catch(() => undefined);
+  if (brainRoot === undefined || root === undefined || root !== join(brainRoot, sessionId)) return undefined;
+  const inside = async (path: string) => {
+    const real = await realpath(path).catch(() => undefined);
+    if (real === undefined || !real.startsWith(root + sep) || !imageFile.test(real)) return undefined;
+    const info = await stat(real);
+    return info.isFile() ? { real, mtime: info.mtimeMs } : undefined;
+  };
+  for (const path of saved) {
+    const found = await inside(path);
+    if (found !== undefined) return found.real;
+  }
+  const found = [];
+  for (const name of await readdir(root)) {
+    const image = await inside(join(root, name));
+    if (image !== undefined) found.push({ ...image, named: name.startsWith(imageName) });
+  }
+  found.sort((left, right) => Number(right.named) - Number(left.named) || right.mtime - left.mtime);
+  return found[0]?.real;
+}
+
+function imageMimeType(data: Buffer, path: string) {
+  if (data.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))) return 'image/png';
+  if (data.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (data.toString('latin1', 0, 4) === 'RIFF' && data.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  const extension = extname(path).slice(1).toLowerCase();
+  return `image/${extension === 'jpg' ? 'jpeg' : extension}`;
+}
+
+async function generateImage(
+  worker: Worker,
+  response: ServerResponse,
+  sessionId: string,
+  turn: ImageTurn,
+  urlModel: string,
+  stream: boolean,
+  cancelled: () => boolean,
+) {
+  const requestId = randomUUID();
+  const imageName = `out_${requestId.slice(0, 8)}`;
+  const inputDir = join(worker.workspace, '.agy-pool-inputs', requestId);
+  let body: JsonObject;
+  try {
+    const imagePaths = turn.images.map((image, index) => {
+      const extension = image.mimeType.slice('image/'.length).toLowerCase().replace(/[^a-z0-9]/gu, '');
+      return join(inputDir, `input_${index + 1}.${extension === 'jpeg' ? 'jpg' : extension}`);
+    });
+    if (imagePaths.length > 0) await mkdir(inputDir, { recursive: true });
+    await Promise.all(
+      turn.images.map((image, index) => writeFile(imagePaths[index] ?? '', Buffer.from(image.data, 'base64'))),
+    );
+    if (cancelled()) return;
+    const args = {
+      prompt: turn.prompt,
+      image_name: imageName,
+      aspect_ratio: turn.aspectRatio,
+      ...(imagePaths.length > 0 ? { image_paths: imagePaths } : {}),
+    };
+    const notes: string[] = [];
+    const saved: string[] = [];
+    let quota: { message: string; text: string } | undefined;
+    const failures = new Map<string, JsonObject>();
+    const result = await worker.prompt(
+      sessionId,
+      [{ type: 'text', text: `Call generate_image once with these arguments, then call finish:\n${JSON.stringify(args)}` }],
+      (text) => notes.push(text),
+      (update) => {
+        if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
+        const output = [...stringLeaves(update.content), ...stringLeaves(update.rawOutput)].join('\n');
+        notes.push(output);
+        const text = [output, JSON.stringify(update.rawOutput ?? null), JSON.stringify(update.content ?? null)].join('\n');
+        if (update.status === 'failed' && quotaPattern.test(text)) {
+          quota = { message: output.trim() === '' ? 'generate_image hit a quota limit' : output, text };
+          for (const failure of [...quotaFailures(update.rawOutput), ...quotaFailures(update.content)]) {
+            failures.set(JSON.stringify(failure), failure);
+          }
+        }
+        for (const [, path] of output.matchAll(/saved at (\S+\.(?:jpe?g|png|webp))/giu)) saved.push(path ?? '');
+        for (const location of Array.isArray(update.locations) ? update.locations : []) {
+          if (isRecord(location) && typeof location.path === 'string') saved.push(location.path);
+        }
+      },
+    );
+    const path = await generatedImage(worker.home, sessionId, saved, imageName);
+    if (path !== undefined) {
+      const data = await readFile(path);
+      const part = { inlineData: { mimeType: imageMimeType(data, path), data: data.toString('base64') } };
+      body = imageResponse(urlModel, [part], 'STOP', result);
+    } else if (quota !== undefined) {
+      throw new HttpError(429, quota.message, retryHint(quota.text), [...failures.values()]);
+    } else if (result.stopReason === 'refusal' || imageRefusal.test(notes.join('\n'))) {
+      body = imageResponse(urlModel, [], 'IMAGE_SAFETY', result);
+    } else {
+      throw new HttpError(502, 'generate_image produced no image');
+    }
+  } finally {
+    await rm(inputDir, { recursive: true, force: true });
+  }
+  if (cancelled()) return;
+  if (!stream) {
+    send(response, 200, body);
+    return;
+  }
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  response.end(sse(body));
+}
+
+const allowsImageTool = (params: JsonObject) => {
+  const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
+  if (typeof toolCall.name === 'string') return toolCall.name === 'generate_image';
+  return toolCall.name === undefined && typeof toolCall.title === 'string' && /\bgenerate_image\b/u.test(toolCall.title);
+};
+
 export async function startPool(config: PoolConfig) {
   const workers = new Map<string, Worker>();
+  const imageWorkers = new Map<string, Worker>();
   for (const [email, profile] of config.accounts) {
     const home = join(config.profilesDir, profile);
     const agents = join(home, '.gemini', 'config', 'agents');
     await mkdir(agents, { recursive: true });
     await mkdir(join(home, 'workspace'), { recursive: true });
+    await rm(join(home, 'workspace', '.agy-pool-inputs'), { recursive: true, force: true });
     await writeFile(join(agents, 'wandermuse.md'), agentDefinition);
-    const worker = new Worker(config.bin, email, home);
+    await writeFile(join(agents, 'wandermuse-image.md'), imageAgentDefinition);
+    const worker = new Worker(config.bin, email, home, 'wandermuse');
+    const imageWorker = new Worker(config.bin, email, home, 'wandermuse-image', allowsImageTool);
     worker.start();
+    imageWorker.start();
     workers.set(email.toLowerCase(), worker);
+    imageWorkers.set(email.toLowerCase(), imageWorker);
   }
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? '/', 'http://agy-pool');
     if (request.method === 'GET' && url.pathname === '/health') {
-      const accounts = [...workers.values()].map((worker) => ({
+      const accounts = [...workers].map(([account, worker]) => ({
         email: worker.email,
         ready: worker.isReady,
         restarts: worker.restarts,
+        imageReady: imageWorkers.get(account)?.isReady === true,
+        imageRestarts: imageWorkers.get(account)?.restarts ?? 0,
       }));
       send(response, accounts.some((account) => account.ready) ? 200 : 503, { accounts });
       return;
@@ -836,9 +1130,10 @@ export async function startPool(config: PoolConfig) {
     const header = request.headers['x-agy-account'];
     const account = typeof header === 'string' ? header.trim().toLowerCase() : '';
     if (account === '') throw new HttpError(400, 'X-Agy-Account is required');
-    const worker = workers.get(account);
+    const model = decodeURIComponent(action[1] ?? '');
+    const worker = (imageModelIds.includes(model) ? imageWorkers : workers).get(account);
     if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
-    await generate(worker, request, response, decodeURIComponent(action[1] ?? ''), action[2] === 'streamGenerateContent');
+    await generate(worker, request, response, model, action[2] === 'streamGenerateContent');
   };
 
   const server = createServer((request, response) => {
@@ -851,8 +1146,9 @@ export async function startPool(config: PoolConfig) {
   return {
     port: (server.address() as AddressInfo).port,
     workers,
+    imageWorkers,
     async close() {
-      for (const worker of workers.values()) worker.stop();
+      for (const worker of [...workers.values(), ...imageWorkers.values()]) worker.stop();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     },

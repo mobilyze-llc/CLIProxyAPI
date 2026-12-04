@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -11,6 +11,13 @@ const alwaysBad = new Set();
 const tuples = new Map();
 const waiting = new Map();
 const usage = { inputTokens: 10, outputTokens: 5, thoughtTokens: 1, totalTokens: 15 };
+const agent = process.argv[process.argv.indexOf('--agent') + 1];
+const permissions = new Map();
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
 
 const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const chunk = (sessionId, text) =>
@@ -19,11 +26,148 @@ const chunk = (sessionId, text) =>
     params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
   });
 
+function permission(sessionId, name, toolCall = { title: name, name }) {
+  const id = `${sessionId}:${name}`;
+  write({
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: { toolCallId: id, ...toolCall },
+      options: [
+        { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
+        { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+        { optionId: 'reject-always', kind: 'reject_always', name: 'Always reject' },
+        { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+      ],
+    },
+  });
+  return new Promise((resolve) => permissions.set(id, resolve)).then(
+    (result) => result?.outcome?.optionId === 'allow-once',
+  );
+}
+
+const tool = (sessionId, status, text, extra = {}) =>
+  write({
+    method: 'session/update',
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: status === 'pending' ? 'tool_call' : 'tool_call_update',
+        toolCallId: `${sessionId}:generate_image`,
+        name: 'generate_image',
+        status,
+        content: text === undefined ? [] : [{ type: 'content', content: { type: 'text', text } }],
+        ...extra,
+      },
+    },
+  });
+
+async function imageTurn(id, sessionId, text) {
+  const done = (stopReason = 'end_turn') => write({ id, result: { stopReason, usage } });
+  const args = JSON.parse(text.slice(text.indexOf('{')));
+  if (text.includes('PERMIT')) await permission(sessionId, 'run_command');
+  if (text.includes('MISNAMED')) {
+    await permission(sessionId, 'misnamed', { name: 'run_command', title: 'Call generate_image' });
+  }
+  const imageCall = text.includes('TITLEONLY') ? { title: 'Call generate_image' } : undefined;
+  if (!(await permission(sessionId, 'generate_image', imageCall))) {
+    tool(sessionId, 'failed', 'permission denied');
+    return done();
+  }
+  tool(sessionId, 'pending', undefined, { rawInput: args });
+  const brain = join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain', sessionId);
+  if (text.includes('REFUSE')) {
+    tool(sessionId, 'failed', 'The image was blocked by the safety policy.');
+    return done();
+  }
+  if (text.includes('SANDBOXPOLICY')) {
+    tool(sessionId, 'failed', 'blocked by sandbox policy');
+    return done();
+  }
+  if (text.includes('SANDBOX')) {
+    tool(sessionId, 'failed', 'workspace access blocked by the sandbox: permission denied');
+    return done();
+  }
+  if (text.includes('CANTGEN')) {
+    tool(sessionId, 'failed', 'I cannot generate the image right now');
+    return done();
+  }
+  if (text.includes('STOPREFUSAL')) {
+    tool(sessionId, 'failed', 'generate_image failed');
+    return done('refusal');
+  }
+  const quotaFailure = {
+    '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+    violations: [
+      {
+        quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+        quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
+      },
+    ],
+  };
+  if (text.includes('RAWQUOTA')) {
+    tool(sessionId, 'failed', 'generate_image failed', {
+      rawOutput: {
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '42s' }],
+        },
+      },
+    });
+    return done();
+  }
+  if (text.includes('TEXTQUOTA')) {
+    const payload = { error: { details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '7s' }] } };
+    tool(sessionId, 'failed', `generate_image failed: ${JSON.stringify(payload)} (see logs)`);
+    return done();
+  }
+  if (text.includes('IMAGEQUOTA')) {
+    tool(sessionId, 'failed', 'RESOURCE_EXHAUSTED: quota exhausted, retry in 42s');
+    return done();
+  }
+  if ((args.image_paths ?? []).some((path) => !existsSync(path))) {
+    tool(sessionId, 'failed', 'image_paths not found');
+    return done();
+  }
+  if (text.includes('ESCAPE')) {
+    const outside = join(process.env.HOME, 'outside.png');
+    writeFileSync(outside, png);
+    symlinkSync(outside, join(brain, `${args.image_name}_1.png`));
+    tool(sessionId, 'completed', `Generated image is saved at ${join(brain, '..', '..', '..', '..', 'outside.png')}`);
+    return done();
+  }
+  if (text.includes('LINKEDSESSION')) {
+    const outside = join(process.env.HOME, `outside-${sessionId}`);
+    mkdirSync(outside, { recursive: true });
+    const path = join(outside, `${args.image_name}_1.png`);
+    writeFileSync(path, png);
+    rmSync(brain, { recursive: true, force: true });
+    symlinkSync(outside, brain);
+    tool(sessionId, 'completed', `Generated image is saved at ${join(brain, `${args.image_name}_1.png`)}`);
+    return done();
+  }
+  if (text.includes('DIRIMAGE')) {
+    mkdirSync(join(brain, `${args.image_name}_0.png`));
+    writeFileSync(join(brain, 'other.png'), png);
+    tool(sessionId, 'completed', 'done');
+    return done();
+  }
+  const extension = text.includes('JPEG') ? 'jpg' : 'png';
+  const path = join(brain, `${args.image_name}_${Date.now()}.${extension}`);
+  writeFileSync(path, extension === 'jpg' ? jpeg : png);
+  tool(sessionId, 'completed', text.includes('NOPATH') ? 'done' : `Generated image is saved at ${path}`);
+  chunk(sessionId, 'Done.');
+  done();
+}
+
 function prompt(id, { sessionId, prompt: blocks }) {
   const count = (prompts.get(sessionId) ?? 0) + 1;
   prompts.set(sessionId, count);
   const text = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
   const image = blocks.find((block) => block.type === 'image');
+  if (agent === 'wandermuse-image') return void imageTurn(id, sessionId, text);
   if (text.includes('BADALWAYS')) alwaysBad.add(sessionId);
   if (text.includes('TUPLE')) tuples.set(sessionId, text.includes('TUPLEBAD'));
   const done = () => write({ id, result: { stopReason: 'end_turn', usage } });
@@ -75,7 +219,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   appendFileSync(log, `${JSON.stringify({ pid: process.pid, ...message })}\n`);
   const { id, method, params } = message;
-  if (method === 'initialize') write({ id, result: { protocolVersion: 1 } });
+  if (method === undefined && permissions.has(id)) {
+    permissions.get(id)(message.result);
+    permissions.delete(id);
+  } else if (method === 'initialize') write({ id, result: { protocolVersion: 1 } });
   else if (method === 'session/new') {
     const sessionId = randomUUID();
     const appData = join(process.env.HOME, '.gemini', 'antigravity-cli');

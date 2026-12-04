@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { StopFilter, normalizeSchema, restartDelay, retryHint, startPool, validate } from './server.ts';
+import {
+  StopFilter,
+  normalizeSchema,
+  restartDelay,
+  retryHint,
+  snapAspectRatio,
+  startPool,
+  validate,
+} from './server.ts';
 
 const email = 'elitman@example.com';
 let profilesDir = '';
@@ -24,26 +34,27 @@ before(async () => {
     profilesDir,
     accounts: new Map([[email, 'elitman']]),
   });
-  const worker = pool.workers.get(email);
-  assert.ok(worker);
-  const call = worker.call.bind(worker);
   const record = (method: string, params: Record<string, unknown>, settled: Promise<unknown>) => {
     const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
     calls.push({ method, sessionId, settled: settled.catch(() => undefined) });
     for (const wake of callWaiters.splice(0)) wake();
   };
-  worker.call = (method, params) => {
-    const gate = method === 'session/set_model' ? setModelGate : undefined;
-    const pending = gate === undefined ? call(method, params) : gate.then(() => call(method, params));
-    record(method, params, pending);
-    return pending;
-  };
-  const notify = worker.notify.bind(worker);
-  worker.notify = (method, params) => {
-    notify(method, params);
-    record(method, params, Promise.resolve());
-  };
-  await worker.ready;
+  for (const worker of [pool.workers.get(email), pool.imageWorkers.get(email)]) {
+    assert.ok(worker);
+    const call = worker.call.bind(worker);
+    worker.call = (method, params) => {
+      const gate = method === 'session/set_model' ? setModelGate : undefined;
+      const pending = gate === undefined ? call(method, params) : gate.then(() => call(method, params));
+      record(method, params, pending);
+      return pending;
+    };
+    const notify = worker.notify.bind(worker);
+    worker.notify = (method, params) => {
+      notify(method, params);
+      record(method, params, Promise.resolve());
+    };
+    await worker.ready;
+  }
 });
 
 after(() => pool.close());
@@ -62,7 +73,13 @@ async function acknowledged(method: string, since: number, count = 1): Promise<C
   return matching;
 }
 
-type Logged = { pid: number; method?: string; params?: { sessionId?: string; prompt?: unknown[] } };
+type Logged = {
+  pid: number;
+  id?: unknown;
+  method?: string;
+  params?: { sessionId?: string; modelId?: string; prompt?: { text?: string }[] };
+  result?: { outcome?: { optionId?: string } };
+};
 
 async function logged(): Promise<Logged[]> {
   const text = await readFile(join(profilesDir, 'elitman', 'acp.log'), 'utf8');
@@ -104,8 +121,9 @@ test('reuses one warm ACP process across sessions', async () => {
   }
   await acknowledged('session/close', since, 2);
   const entries = await logged();
-  assert.equal(entries.filter((entry) => entry.method === 'initialize').length, 1);
-  assert.equal(new Set(entries.map((entry) => entry.pid)).size, 1);
+  const pids = new Set(entries.filter((entry) => entry.method === 'session/new').map((entry) => entry.pid));
+  assert.equal(pids.size, 1);
+  assert.equal(entries.filter((entry) => entry.method === 'initialize' && pids.has(entry.pid)).length, 1);
   assert.equal(entries.filter((entry) => entry.method === 'session/new').length, 2);
   assert.equal(entries.filter((entry) => entry.method === 'session/close').length, 2);
 });
@@ -357,4 +375,240 @@ test('sends no prompt when the client disconnects before the model is set', asyn
   const [closed] = await acknowledged('session/close', since);
   assert.equal(closed?.sessionId, created?.sessionId);
   assert.equal(calls.slice(since).filter((each) => each.method === 'session/prompt').length, 0);
+});
+
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+async function imageArgs() {
+  const entries = await logged();
+  const text = entries.findLast((entry) => entry.method === 'session/prompt')?.params?.prompt?.[0]?.text ?? '';
+  return JSON.parse(text.slice(text.indexOf('{'))) as {
+    prompt: string;
+    image_name: string;
+    aspect_ratio: string;
+    image_paths?: string[];
+  };
+}
+
+test('generates an image on the image worker with the orchestrator model', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', {
+    systemInstruction: { parts: [{ text: 'Watercolor.' }] },
+    ...user({ text: 'a lighthouse' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
+  assert.equal(body.candidates[0].finishReason, 'STOP');
+  assert.equal(body.modelVersion, 'gemini-nano-banana-2.1');
+  const entries = await logged();
+  assert.equal(entries.findLast((entry) => entry.method === 'session/set_model')?.params?.modelId, 'gemini-4-hydrogen-low');
+  const { image_name: imageName, ...args } = await imageArgs();
+  assert.match(imageName, /^out_[0-9a-f]{8}$/u);
+  assert.deepEqual(args, { prompt: 'Watercolor.\na lighthouse', aspect_ratio: '1:1' });
+});
+
+test('streams an image found by scanning the session brain directory', async () => {
+  const response = await post('gemini-3.1-flash-image', 'streamGenerateContent', user({ text: 'JPEG NOPATH' }));
+  assert.equal(response.status, 200);
+  const events = (await response.text()).split('\n\n').filter((each) => each.startsWith('data: '));
+  assert.equal(events.length, 1);
+  const candidate = JSON.parse(events[0]?.slice('data: '.length) ?? '').candidates[0];
+  assert.equal(candidate.content.parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(candidate.finishReason, 'STOP');
+});
+
+test('writes reference images for generate_image and deletes them afterwards', async () => {
+  const response = await post('gemini-3-pro-image-preview', 'generateContent', {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: 'blend these' },
+          { inline_data: { mime_type: 'image/png', data: png } },
+          { inlineData: { mimeType: 'image/jpeg', data: '/9j/4AAQ' } },
+        ],
+      },
+    ],
+    generation_config: { response_modalities: ['text', 'image'], image_config: { aspect_ratio: '4:5', image_size: '2K' } },
+  });
+  assert.equal(response.status, 200);
+  const args = await imageArgs();
+  assert.equal(args.aspect_ratio, '3:4');
+  const inputs = join(profilesDir, 'elitman', 'workspace', '.agy-pool-inputs');
+  assert.deepEqual(
+    args.image_paths?.map((path) => path.slice(inputs.length).replace(/^\/[^/]+\//u, '')),
+    ['input_1.png', 'input_2.jpg'],
+  );
+  assert.ok(args.image_paths?.every((path) => path.startsWith(`${inputs}/`) && !existsSync(path)));
+  assert.deepEqual(await readdir(inputs), []);
+});
+
+test('rejects more than 3 reference images and an invalid aspect ratio with 400', async () => {
+  const image = { inlineData: { mimeType: 'image/png', data: png } };
+  const many = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'x' }, image, image, image, image));
+  assert.equal(many.status, 400);
+  const zero = await post('gemini-nano-banana-2.1', 'generateContent', {
+    ...user({ text: 'x' }),
+    generationConfig: { imageConfig: { aspectRatio: '0:1' } },
+  });
+  assert.equal(zero.status, 400);
+});
+
+test('passes supported aspect ratios through and snaps others to the nearest', () => {
+  assert.deepEqual(
+    [undefined, '9:16', '4:5', '5:4', '21:9', '2:2'].map(snapAspectRatio),
+    ['1:1', '9:16', '3:4', '4:3', '16:9', '1:1'],
+  );
+  for (const bad of ['0:1', '1:0', '3', 'a:b', 4]) assert.throws(() => snapAspectRatio(bad), /W:H/u);
+});
+
+test('returns IMAGE_SAFETY with HTTP 200 when generate_image is refused', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'REFUSE' }));
+  assert.equal(response.status, 200);
+  const candidate = (await response.json()).candidates[0];
+  assert.deepEqual(candidate.content.parts, []);
+  assert.equal(candidate.finishReason, 'IMAGE_SAFETY');
+});
+
+test('returns 502 when generate_image fails with a sandbox error that mentions blocked', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'SANDBOX' }));
+  assert.equal(response.status, 502);
+});
+
+test('returns 502 when generate_image fails without explicit safety refusal wording', async () => {
+  for (const text of ['CANTGEN', 'SANDBOXPOLICY']) {
+    const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text }));
+    assert.equal(response.status, 502, text);
+  }
+});
+
+test('returns IMAGE_SAFETY with HTTP 200 when the prompt stops with a refusal', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'STOPREFUSAL' }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).candidates[0].finishReason, 'IMAGE_SAFETY');
+});
+
+const quotaFailure = {
+  '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+  violations: [
+    {
+      quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+      quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
+    },
+  ],
+};
+
+test('keeps RetryInfo and QuotaFailure from a structured generate_image rawOutput', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'RAWQUOTA' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '42');
+  const { error } = await response.json();
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.deepEqual(error.details, [
+    { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '42s' },
+    quotaFailure,
+  ]);
+});
+
+test('keeps RetryInfo and QuotaFailure from JSON inside generate_image text output', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'TEXTQUOTA' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '7');
+  const { error } = await response.json();
+  assert.deepEqual(error.details, [
+    { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '7s' },
+    quotaFailure,
+  ]);
+});
+
+test('maps a generate_image quota failure to 429 with Retry-After', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'IMAGEQUOTA' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '42');
+});
+
+test('ignores a generated path outside the session brain directory', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'ESCAPE' }));
+  assert.equal(response.status, 502);
+});
+
+test('ignores an image when the session brain directory is a symlink', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'LINKEDSESSION' }));
+  assert.equal(response.status, 502);
+});
+
+test('skips a directory that is named like the generated image', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'DIRIMAGE' }));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
+});
+
+test('sends no image prompt when the client disconnects while reference images are written', async () => {
+  const since = calls.length;
+  const fs = createRequire(import.meta.url)('node:fs/promises') as typeof import('node:fs/promises');
+  const original = fs.writeFile;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered = () => {};
+  const writing = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  fs.writeFile = (async (...args: Parameters<typeof original>) => {
+    if (String(args[0]).includes('.agy-pool-inputs')) {
+      entered();
+      await gate;
+    }
+    return original(...args);
+  }) as typeof original;
+  syncBuiltinESMExports();
+  try {
+    const outgoing = request({
+      host: '127.0.0.1',
+      port: pool.port,
+      method: 'POST',
+      path: '/v1beta/models/gemini-nano-banana-2.1:generateContent',
+      headers: { 'content-type': 'application/json', 'x-agy-account': email },
+    });
+    outgoing.on('error', () => undefined);
+    outgoing.end(JSON.stringify(user({ text: 'x' }, { inlineData: { mimeType: 'image/png', data: png } })));
+    await writing;
+    outgoing.destroy();
+    await called('session/cancel', since);
+  } finally {
+    fs.writeFile = original;
+    syncBuiltinESMExports();
+    release();
+  }
+  await acknowledged('session/close', since);
+  assert.equal(calls.slice(since).filter((each) => each.method === 'session/prompt').length, 0);
+});
+
+test('the image worker allows only generate_image permission requests', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'PERMIT' }));
+  assert.equal(response.status, 200);
+  const entries = await logged();
+  const sessionId = entries.findLast((entry) => entry.method === 'session/prompt')?.params?.sessionId;
+  const choice = (name: string) => entries.find((entry) => entry.id === `${sessionId}:${name}`)?.result?.outcome?.optionId;
+  assert.equal(choice('run_command'), 'reject-once');
+  assert.equal(choice('generate_image'), 'allow-once');
+});
+
+test('the image worker rejects a non-generate_image tool whose title names generate_image', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'MISNAMED' }));
+  assert.equal(response.status, 200);
+  const entries = await logged();
+  const sessionId = entries.findLast((entry) => entry.method === 'session/prompt')?.params?.sessionId;
+  const choice = (name: string) => entries.find((entry) => entry.id === `${sessionId}:${name}`)?.result?.outcome?.optionId;
+  assert.equal(choice('misnamed'), 'reject-once');
+  assert.equal(choice('generate_image'), 'allow-once');
+});
+
+test('the image worker allows a title-only generate_image permission request', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'TITLEONLY' }));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
 });

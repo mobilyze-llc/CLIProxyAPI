@@ -49,7 +49,20 @@ func TestGetAgyPoolModels(t *testing.T) {
 		}
 		count += len(ids)
 	}
-	if len(models) != count {
-		t.Fatalf("GetAgyPoolModels returned %d models, want %d", len(models), count)
+	for _, id := range []string{"gemini-3.1-flash-image", "gemini-nano-banana-2.1", "gemini-3-pro-image-preview"} {
+		model := models[id]
+		if model == nil {
+			t.Fatalf("missing %s", id)
+		}
+		if model.Thinking != nil || !reflect.DeepEqual(model.SupportedOutputModalities, []string{"IMAGE"}) {
+			t.Fatalf("%s thinking/output = %v / %v, want nil / [IMAGE]", id, model.Thinking, model.SupportedOutputModalities)
+		}
+		if model.OutputTokenLimit != 65536 || model.InputTokenLimit != 1048576 || model.Type != "gemini" || model.OwnedBy != "google" {
+			t.Fatalf("%s = %+v", id, model)
+		}
+		count++
+	}
+	if len(models) != count || count != 17 {
+		t.Fatalf("GetAgyPoolModels returned %d models, want %d (17)", len(models), count)
 	}
 }
