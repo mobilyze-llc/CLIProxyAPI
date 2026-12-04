@@ -256,6 +256,10 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
+	if m.refusesAuth(auth) {
+		m.mu.Unlock()
+		return nil, ErrAntigravityOAuthDisabled
+	}
 	if m.oauthModelAlias.Load() != aliasTableBeforeSave {
 		cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 		if len(auth.ModelStates) > 0 {
@@ -776,6 +780,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if m.authEpochs[auth.ID] != auth.RegistrationEpoch {
 		m.mu.Unlock()
 		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
+	}
+	if m.refusesAuth(auth) {
+		m.mu.Unlock()
+		return nil, false, false, false, ErrAntigravityOAuthDisabled
 	}
 	mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
 	if m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) {

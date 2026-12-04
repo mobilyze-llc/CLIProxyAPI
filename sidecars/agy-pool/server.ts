@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type PoolConfig = {
-  host: string;
   port: number;
   bin: string;
   profilesDir: string;
@@ -16,7 +15,7 @@ export type PoolConfig = {
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
 type Block = { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string };
-type Turn = { model: string; blocks: Block[]; json: boolean; schema?: Json };
+type Turn = { model: string; blocks: Block[]; json: boolean; schema?: Json; stops: string[] };
 type Usage = { inputTokens: number; outputTokens: number; thoughtTokens: number; totalTokens: number };
 type PromptResult = { stopReason: string; usage: Usage };
 
@@ -39,7 +38,7 @@ const families: Record<string, { levels: string[]; fallback: string }> = {
   'gemini-4-carbon': { levels: ['low', 'medium', 'high'], fallback: 'high' },
 };
 
-export const modelIds = Object.entries(families).flatMap(([base, { levels }]) => [
+const modelIds = Object.entries(families).flatMap(([base, { levels }]) => [
   base,
   ...levels.map((level) => `${base}-${level}`),
 ]);
@@ -49,13 +48,19 @@ const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 const isRecord = (value: unknown): value is JsonObject =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const snakeCase = (name: string) => name.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
+
+const field = (record: JsonObject, name: string): Json | undefined => record[name] ?? record[snakeCase(name)];
+
+export type RetryHint = { retryDelay: string; retryAfter: number };
+
 class HttpError extends Error {
   status: number;
-  retryAfter?: number;
-  constructor(status: number, message: string, retryAfter?: number) {
+  retry?: RetryHint;
+  constructor(status: number, message: string, retry?: RetryHint) {
     super(message);
     this.status = status;
-    this.retryAfter = retryAfter;
+    this.retry = retry;
   }
 }
 
@@ -81,15 +86,35 @@ const retryUnits: Record<string, number> = {
   hour: 3600,
 };
 
-export function retryAfterSeconds(text: string): number | undefined {
-  const delay = /retryDelay\W+(\d+(?:\.\d+)?)s/iu.exec(text);
-  if (delay) return Math.ceil(Number(delay[1]));
+const durationUnits: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001, us: 1e-6, 'µs': 1e-6, ns: 1e-9 };
+
+const durationPart = '(\\d+(?:\\.\\d+)?)(h|ms|us|µs|ns|m|s)';
+
+const secondsHint = (seconds: number): RetryHint => ({
+  retryDelay: `${seconds}s`,
+  retryAfter: Math.ceil(seconds),
+});
+
+function structuredRetry(text: string, key: string): RetryHint | undefined {
+  const match = new RegExp(`${key}\\W+((?:${durationPart})+)(?![a-z])`, 'iu').exec(text);
+  if (!match) return undefined;
+  const retryDelay = (match[1] ?? '').toLowerCase();
+  let seconds = 0;
+  for (const [, amount, unit] of retryDelay.matchAll(new RegExp(durationPart, 'gu'))) {
+    seconds += Number(amount) * (durationUnits[unit ?? ''] ?? 0);
+  }
+  return { retryDelay, retryAfter: Math.ceil(seconds) };
+}
+
+export function retryHint(text: string): RetryHint | undefined {
+  const structured = structuredRetry(text, 'retryDelay') ?? structuredRetry(text, 'quotaResetDelay');
+  if (structured) return structured;
   const at = /(?:reset|retry)\w*\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2})?)/iu.exec(
     text,
   );
   if (at) {
     const wait = Date.parse(at[1] ?? '') - Date.now();
-    if (Number.isFinite(wait)) return Math.max(0, Math.ceil(wait / 1000));
+    if (Number.isFinite(wait)) return secondsHint(Math.max(0, wait / 1000));
   }
   const after = /(?:reset|retry)\w*\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*[a-z]+\s*)+)/iu.exec(text);
   if (!after) return undefined;
@@ -100,14 +125,16 @@ export function retryAfterSeconds(text: string): number | undefined {
     if (factor === undefined) break;
     seconds += Number(amount) * factor;
   }
-  return seconds > 0 ? Math.ceil(seconds) : undefined;
+  return seconds > 0 ? secondsHint(seconds) : undefined;
 }
+
+export const restartDelay = (startupFailures: number) => Math.min(1000 * 2 ** startupFailures, 30_000);
 
 function httpError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
   if (error instanceof AcpError) {
     if (/RESOURCE_EXHAUSTED|\b429\b|quota/iu.test(error.detail)) {
-      return new HttpError(429, error.message, retryAfterSeconds(error.detail));
+      return new HttpError(429, error.message, retryHint(error.detail));
     }
     if (/authentication required|unauthenticated|not logged in/iu.test(error.detail)) {
       return new HttpError(401, error.message);
@@ -130,6 +157,7 @@ class Worker {
   private pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
   private listeners = new Map<string, (update: JsonObject) => void>();
   private stopped = false;
+  private startupFailures = 0;
 
   constructor(bin: string, email: string, home: string) {
     this.bin = bin;
@@ -182,6 +210,7 @@ class Worker {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     }).then(() => {
       this.isReady = true;
+      this.startupFailures = 0;
     });
     this.ready.catch((error: unknown) => console.error(`agy acp for ${this.email} did not start`, error));
   }
@@ -276,6 +305,8 @@ class Worker {
   private fail(child: ChildProcessWithoutNullStreams, error: Error) {
     if (this.child !== child) return;
     this.child = undefined;
+    const delay = restartDelay(this.startupFailures);
+    if (!this.isReady) this.startupFailures += 1;
     this.isReady = false;
     child.kill();
     for (const waiter of this.pending.values()) waiter.reject(error);
@@ -288,7 +319,7 @@ class Worker {
     this.ready.catch(() => undefined);
     setTimeout(() => {
       if (!this.stopped) this.start();
-    }, 1000).unref();
+    }, delay).unref();
   }
 }
 
@@ -426,11 +457,12 @@ export function validate(value: Json, schema: Json, root: Json = schema, path = 
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
       return `${path} must have at most ${schema.maxItems} items`;
     }
-    if (schema.items !== undefined) {
-      for (const [index, item] of value.entries()) {
-        const error = validate(item, schema.items, root, `${path}[${index}]`);
-        if (error !== undefined) return error;
-      }
+    const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
+    for (const [index, item] of value.entries()) {
+      const itemSchema = index < prefixItems.length ? prefixItems[index] : schema.items;
+      if (itemSchema === undefined) continue;
+      const error = validate(item, itemSchema, root, `${path}[${index}]`);
+      if (error !== undefined) return error;
     }
   }
   if (isRecord(value)) {
@@ -473,16 +505,26 @@ export function translate(body: unknown, urlModel: string): Turn {
   if (Array.isArray(body.tools) && body.tools.length > 0) {
     throw new HttpError(400, 'agy-pool does not support tool declarations');
   }
-  const config = isRecord(body.generationConfig) ? body.generationConfig : {};
-  const modalities = config.responseModalities;
+  const generationConfig = field(body, 'generationConfig');
+  const config = isRecord(generationConfig) ? generationConfig : {};
+  const modalities = field(config, 'responseModalities');
   if (Array.isArray(modalities) && modalities.some((each) => String(each).toUpperCase() !== 'TEXT')) {
     throw new HttpError(400, 'agy-pool returns text only');
   }
-  const thinking = isRecord(config.thinkingConfig) ? config.thinkingConfig.thinkingLevel : undefined;
+  const candidateCount = field(config, 'candidateCount');
+  if (typeof candidateCount === 'number' && candidateCount > 1) {
+    throw new HttpError(400, 'agy-pool returns one candidate');
+  }
+  const stopSequences = field(config, 'stopSequences');
+  const stops = Array.isArray(stopSequences)
+    ? stopSequences.filter((each): each is string => typeof each === 'string' && each !== '')
+    : [];
+  const thinkingConfig = field(config, 'thinkingConfig');
+  const thinking = isRecord(thinkingConfig) ? field(thinkingConfig, 'thinkingLevel') : undefined;
   const model = agyModel(urlModel, thinking);
   if (model === undefined) throw new HttpError(400, `agy-pool does not serve ${urlModel} at ${String(thinking)}`);
   const blocks: Block[] = [];
-  const system = partsOf(body.systemInstruction ?? body.system_instruction)
+  const system = partsOf(field(body, 'systemInstruction'))
     .map((part) => (isRecord(part) && typeof part.text === 'string' ? part.text : ''))
     .join('\n')
     .trim();
@@ -495,11 +537,11 @@ export function translate(body: unknown, urlModel: string): Turn {
     if (contents.length > 1) blocks.push({ type: 'text', text: role === 'model' ? 'Assistant:' : 'User:' });
     for (const part of partsOf(content)) {
       if (!isRecord(part)) throw new HttpError(400, 'a content part is not an object');
-      const inline = part.inlineData ?? part.inline_data;
+      const inline = field(part, 'inlineData');
       if (typeof part.text === 'string') {
         if (part.thought !== true) blocks.push({ type: 'text', text: part.text });
       } else if (isRecord(inline)) {
-        const mimeType = inline.mimeType ?? inline.mime_type;
+        const mimeType = field(inline, 'mimeType');
         if (typeof mimeType !== 'string' || !mimeType.startsWith('image/') || typeof inline.data !== 'string') {
           throw new HttpError(400, 'agy-pool accepts only base64 image inline data');
         }
@@ -509,10 +551,9 @@ export function translate(body: unknown, urlModel: string): Turn {
       }
     }
   }
-  const rawSchema =
-    config.responseJsonSchema ?? config.response_json_schema ?? config.responseSchema ?? config.response_schema;
+  const rawSchema = field(config, 'responseJsonSchema') ?? field(config, 'responseSchema');
   const schema = rawSchema === undefined ? undefined : normalizeSchema(rawSchema);
-  const json = schema !== undefined || config.responseMimeType === 'application/json';
+  const json = schema !== undefined || field(config, 'responseMimeType') === 'application/json';
   if (json) {
     blocks.push({
       type: 'text',
@@ -522,7 +563,44 @@ export function translate(body: unknown, urlModel: string): Turn {
           : `Reply with only one JSON value and no other text. It must validate against this JSON Schema:\n${JSON.stringify(schema)}`,
     });
   }
-  return { model, blocks, json, schema };
+  return { model, blocks, json, schema, stops };
+}
+
+export class StopFilter {
+  stopped = false;
+  private held = '';
+  private readonly stops: string[];
+  private readonly holdback: number;
+
+  constructor(stops: string[]) {
+    this.stops = stops;
+    this.holdback = Math.max(0, ...stops.map((stop) => stop.length - 1));
+  }
+
+  push(chunk: string): string {
+    if (this.stopped) return '';
+    const text = this.held + chunk;
+    const indexes = this.stops.map((stop) => text.indexOf(stop)).filter((index) => index >= 0);
+    if (indexes.length > 0) {
+      this.stopped = true;
+      this.held = '';
+      return text.slice(0, Math.min(...indexes));
+    }
+    const cut = Math.max(0, text.length - this.holdback);
+    this.held = text.slice(cut);
+    return text.slice(0, cut);
+  }
+
+  flush(): string {
+    const rest = this.held;
+    this.held = '';
+    return rest;
+  }
+}
+
+function applyStops(text: string, stops: string[]) {
+  const filter = new StopFilter(stops);
+  return filter.push(text) + filter.flush();
 }
 
 const finishReasons: Record<string, string> = {
@@ -567,13 +645,16 @@ function send(response: ServerResponse, status: number, body: JsonObject, header
 
 function sendError(response: ServerResponse, error: HttpError) {
   const headers: Record<string, string> = {};
-  if (error.retryAfter !== undefined) headers['retry-after'] = String(error.retryAfter);
-  send(
-    response,
-    error.status,
-    { error: { code: error.status, message: error.message, status: statusNames[error.status] ?? 'INTERNAL' } },
-    headers,
-  );
+  const body: JsonObject = {
+    code: error.status,
+    message: error.message,
+    status: statusNames[error.status] ?? 'INTERNAL',
+  };
+  if (error.retry !== undefined) {
+    headers['retry-after'] = String(error.retry.retryAfter);
+    body.details = [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: error.retry.retryDelay }];
+  }
+  send(response, error.status, { error: body }, headers);
 }
 
 const sse = (body: JsonObject) => `data: ${JSON.stringify(body)}\n\n`;
@@ -651,12 +732,21 @@ async function plain(
   cancelled: () => boolean,
 ) {
   let text = '';
-  const result = await worker.prompt(sessionId, turn.blocks, (chunk) => {
-    text += chunk;
+  const filter = new StopFilter(turn.stops);
+  const emit = (piece: string) => {
+    if (piece === '') return;
+    text += piece;
     if (!stream || cancelled()) return;
     if (!response.headersSent) response.writeHead(200, { 'content-type': 'text/event-stream' });
-    response.write(sse(geminiResponse(turn.model, chunk)));
+    response.write(sse(geminiResponse(turn.model, piece)));
+  };
+  const result = await worker.prompt(sessionId, turn.blocks, (chunk) => {
+    const wasStopped = filter.stopped;
+    emit(filter.push(chunk));
+    if (!wasStopped && filter.stopped) worker.notify('session/cancel', { sessionId });
   });
+  emit(filter.flush());
+  if (filter.stopped) result.stopReason = 'end_turn';
   if (cancelled()) return;
   if (!stream) {
     send(response, 200, geminiResponse(turn.model, text, result));
@@ -679,7 +769,7 @@ async function structured(
     const result = await worker.prompt(sessionId, blocks, (chunk) => {
       text += chunk;
     });
-    return { result, verdict: checkReply(text, turn.schema) };
+    return { result, verdict: checkReply(applyStops(text, turn.stops), turn.schema) };
   };
   const first = await ask(turn.blocks);
   let { result, verdict } = first;
@@ -737,20 +827,15 @@ export async function startPool(config: PoolConfig) {
       send(response, accounts.some((account) => account.ready) ? 200 : 503, { accounts });
       return;
     }
-    if (request.method === 'GET' && url.pathname === '/v1/models') {
-      send(response, 200, {
-        object: 'list',
-        data: modelIds.map((id) => ({ id, object: 'model', owned_by: 'google' })),
-      });
-      return;
-    }
     const action = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/u.exec(url.pathname);
     if (request.method !== 'POST' || action === null) {
       throw new HttpError(404, `${request.method} ${url.pathname} is not served`);
     }
-    const account = request.headers['x-agy-account'];
-    const worker = typeof account === 'string' ? workers.get(account.trim().toLowerCase()) : undefined;
-    if (worker === undefined) throw new HttpError(400, 'X-Agy-Account must name a configured account');
+    const header = request.headers['x-agy-account'];
+    const account = typeof header === 'string' ? header.trim().toLowerCase() : '';
+    if (account === '') throw new HttpError(400, 'X-Agy-Account is required');
+    const worker = workers.get(account);
+    if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
     await generate(worker, request, response, decodeURIComponent(action[1] ?? ''), action[2] === 'streamGenerateContent');
   };
 
@@ -760,7 +845,7 @@ export async function startPool(config: PoolConfig) {
       else response.end();
     });
   });
-  await new Promise<void>((resolve) => server.listen(config.port, config.host, resolve));
+  await new Promise<void>((resolve) => server.listen(config.port, '127.0.0.1', resolve));
   return {
     port: (server.address() as AddressInfo).port,
     workers,
@@ -786,7 +871,6 @@ export function configFromEnvironment(): PoolConfig {
     accounts.set(email, profile);
   }
   return {
-    host: process.env.AGY_POOL_HOST?.trim() || '127.0.0.1',
     port: Number(process.env.AGY_POOL_PORT?.trim() || '8321'),
     bin: required('AGY_BIN'),
     profilesDir: required('AGY_POOL_PROFILES_DIR'),
@@ -797,7 +881,7 @@ export function configFromEnvironment(): PoolConfig {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const config = configFromEnvironment();
   const pool = await startPool(config);
-  console.log(`agy-pool on ${config.host}:${pool.port} for ${[...config.accounts.keys()].join(', ')}`);
+  console.log(`agy-pool on 127.0.0.1:${pool.port} for ${[...config.accounts.keys()].join(', ')}`);
   const shutdown = () => {
     void pool.close().then(() => process.exit(0));
   };

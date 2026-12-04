@@ -8,6 +8,7 @@ const log = join(process.env.HOME, 'acp.log');
 const profile = basename(process.env.HOME);
 const prompts = new Map();
 const alwaysBad = new Set();
+const tuples = new Map();
 const waiting = new Map();
 const usage = { inputTokens: 10, outputTokens: 5, thoughtTokens: 1, totalTokens: 15 };
 
@@ -24,14 +25,35 @@ function prompt(id, { sessionId, prompt: blocks }) {
   const text = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
   const image = blocks.find((block) => block.type === 'image');
   if (text.includes('BADALWAYS')) alwaysBad.add(sessionId);
+  if (text.includes('TUPLE')) tuples.set(sessionId, text.includes('TUPLEBAD'));
   const done = () => write({ id, result: { stopReason: 'end_turn', usage } });
-  if (text.includes('QUOTA') && (!text.includes('QUOTA:') || text.includes(`QUOTA:${profile}`))) {
+  if (text.includes('QUOTARESET')) {
+    write({
+      id,
+      error: {
+        code: -32000,
+        message: 'RESOURCE_EXHAUSTED: quota exhausted',
+        data: {
+          details: [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'RATE_LIMIT_EXCEEDED',
+              metadata: { quotaResetDelay: '479.417207ms' },
+            },
+          ],
+        },
+      },
+    });
+  } else if (text.includes('QUOTA') && (!text.includes('QUOTA:') || text.includes(`QUOTA:${profile}`))) {
     write({ id, error: { code: -32000, message: 'RESOURCE_EXHAUSTED: quota exhausted, retry in 42s' } });
   } else if (text.includes('SLOW')) {
     chunk(sessionId, 'partial');
     waiting.set(sessionId, id);
   } else if (image) {
     chunk(sessionId, `image ${image.mimeType} ${image.data}`);
+    done();
+  } else if (tuples.has(sessionId)) {
+    chunk(sessionId, tuples.get(sessionId) && count === 1 ? '["a", 1, 2]' : '["a", 1]');
     done();
   } else if (alwaysBad.has(sessionId) || (text.includes('BADONCE') && count === 1)) {
     chunk(sessionId, '{"name": 1}');

@@ -5,25 +5,49 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { startPool } from './server.ts';
+import { StopFilter, normalizeSchema, restartDelay, retryHint, startPool, validate } from './server.ts';
 
 const email = 'elitman@example.com';
 let profilesDir = '';
 let pool: Awaited<ReturnType<typeof startPool>>;
 
+type Call = { method: string; sessionId?: string; settled: Promise<unknown> };
+const calls: Call[] = [];
+const callWaiters: (() => void)[] = [];
+
 before(async () => {
   profilesDir = await mkdtemp(join(tmpdir(), 'agy-pool-'));
   pool = await startPool({
-    host: '127.0.0.1',
     port: 0,
     bin: fileURLToPath(new URL('./fake-acp.mjs', import.meta.url)),
     profilesDir,
     accounts: new Map([[email, 'elitman']]),
   });
-  await pool.workers.get(email)?.ready;
+  const worker = pool.workers.get(email);
+  assert.ok(worker);
+  const call = worker.call.bind(worker);
+  worker.call = (method, params) => {
+    const pending = call(method, params);
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
+    calls.push({ method, sessionId, settled: pending.catch(() => undefined) });
+    for (const wake of callWaiters.splice(0)) wake();
+    return pending;
+  };
+  await worker.ready;
 });
 
 after(() => pool.close());
+
+async function acknowledged(method: string, since: number, count = 1): Promise<Call[]> {
+  for (;;) {
+    const matching = calls.slice(since).filter((each) => each.method === method);
+    if (matching.length >= count) {
+      await Promise.all(matching.map((each) => each.settled));
+      return matching;
+    }
+    await new Promise<void>((resolve) => callWaiters.push(resolve));
+  }
+}
 
 type Logged = { pid: number; method?: string; params?: { sessionId?: string; prompt?: unknown[] } };
 
@@ -35,26 +59,29 @@ async function logged(): Promise<Logged[]> {
     .map((line) => JSON.parse(line) as Logged);
 }
 
-async function eventually(check: (entries: Logged[]) => boolean) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const entries = await logged();
-    if (check(entries)) return entries;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.fail('the fake ACP log never reached the expected state');
-}
-
-function post(model: string, action: string, body: object) {
+function post(model: string, action: string, body: object, account: string | null = email) {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (account !== null) headers['x-agy-account'] = account;
   return fetch(`http://127.0.0.1:${pool.port}/v1beta/models/${model}:${action}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-agy-account': email },
+    headers,
     body: JSON.stringify(body),
   });
+}
+
+async function streamedText(response: Response) {
+  const events = (await response.text())
+    .split('\n\n')
+    .filter((each) => each.startsWith('data: '))
+    .map((each) => JSON.parse(each.slice('data: '.length)));
+  const text = events.map((event) => event.candidates[0].content.parts[0]?.text ?? '').join('');
+  return { text, finishReason: events.at(-1)?.candidates[0].finishReason };
 }
 
 const user = (...parts: object[]) => ({ contents: [{ role: 'user', parts }] });
 
 test('reuses one warm ACP process across sessions', async () => {
+  const since = calls.length;
   for (let index = 0; index < 2; index += 1) {
     const response = await post('gemini-4-hydrogen', 'generateContent', user({ text: 'hi' }));
     assert.equal(response.status, 200);
@@ -62,12 +89,12 @@ test('reuses one warm ACP process across sessions', async () => {
     assert.equal(body.candidates[0].content.parts[0].text, 'Hello world');
     assert.equal(body.modelVersion, 'gemini-4-hydrogen-low');
   }
-  const entries = await eventually(
-    (all) => all.filter((entry) => entry.method === 'session/close').length >= 2,
-  );
+  await acknowledged('session/close', since, 2);
+  const entries = await logged();
   assert.equal(entries.filter((entry) => entry.method === 'initialize').length, 1);
   assert.equal(new Set(entries.map((entry) => entry.pid)).size, 1);
   assert.equal(entries.filter((entry) => entry.method === 'session/new').length, 2);
+  assert.equal(entries.filter((entry) => entry.method === 'session/close').length, 2);
 });
 
 test('forwards inline images as ACP image blocks', async () => {
@@ -82,6 +109,17 @@ test('forwards inline images as ACP image blocks', async () => {
   const entries = await logged();
   const sent = entries.findLast((entry) => entry.method === 'session/prompt')?.params?.prompt;
   assert.deepEqual(sent?.at(-1), { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' });
+});
+
+test('reads snake_case generation_config for JSON mode and thinking level', async () => {
+  const response = await post('gemini-4-hydrogen', 'generateContent', {
+    ...user({ text: 'JSON' }),
+    generation_config: { response_mime_type: 'application/json', thinking_config: { thinking_level: 'high' } },
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.modelVersion, 'gemini-4-hydrogen-high');
+  assert.deepEqual(JSON.parse(body.candidates[0].content.parts[0].text), { name: 'ok', note: null });
 });
 
 const schema = {
@@ -116,14 +154,140 @@ test('returns 422 when the repaired reply still fails the schema', async () => {
   assert.match((await response.json()).error.message, /\$\.name must be string/u);
 });
 
-test('maps an ACP quota error to 429 with Retry-After', async () => {
+const tuple = { type: 'ARRAY', prefixItems: [{ type: 'STRING' }, { type: 'INTEGER' }], items: false };
+
+test('validates prefixItems against their index and items: false against the rest', () => {
+  const normalized = normalizeSchema(tuple);
+  assert.equal(validate(['a', 1], normalized), undefined);
+  assert.equal(validate(['a'], normalized), undefined);
+  assert.equal(validate(['a', 'b'], normalized), '$[1] must be integer');
+  assert.equal(validate(['a', 1, 2], normalized), '$[2] is not allowed');
+  const rest = normalizeSchema({ type: 'ARRAY', prefixItems: [{ type: 'STRING' }], items: { type: 'INTEGER' } });
+  assert.equal(validate(['a', 1, 2], rest), undefined);
+  assert.equal(validate(['a', 1, 'b'], rest), '$[2] must be integer');
+  assert.equal(validate([1, 2], normalizeSchema({ type: 'ARRAY', items: { type: 'INTEGER' } })), undefined);
+});
+
+test('accepts a valid tuple reply', async () => {
+  const response = await post('gemini-4-carbon', 'generateContent', {
+    ...user({ text: 'TUPLE' }),
+    generationConfig: { responseJsonSchema: tuple },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse((await response.json()).candidates[0].content.parts[0].text), ['a', 1]);
+});
+
+test('repairs a tuple reply with an element past prefixItems', async () => {
+  const response = await post('gemini-4-carbon', 'generateContent', {
+    ...user({ text: 'TUPLEBAD' }),
+    generationConfig: { responseJsonSchema: tuple },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse((await response.json()).candidates[0].content.parts[0].text), ['a', 1]);
+  const entries = await logged();
+  const repair = entries.filter((entry) => entry.method === 'session/prompt').at(-1);
+  assert.match(JSON.stringify(repair?.params?.prompt), /\$\[2\] is not allowed/u);
+});
+
+test('maps an ACP quota error to 429 with Retry-After and RetryInfo', async () => {
   const response = await post('gemini-4-hydrogen-medium', 'generateContent', user({ text: 'QUOTA' }));
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('retry-after'), '42');
-  assert.equal((await response.json()).error.status, 'RESOURCE_EXHAUSTED');
+  const { error } = await response.json();
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.deepEqual(error.details, [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '42s' }]);
+});
+
+test('keeps the exact quotaResetDelay of an ACP quota error', async () => {
+  const response = await post('gemini-4-hydrogen-medium', 'generateContent', user({ text: 'QUOTARESET' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '1');
+  const { error } = await response.json();
+  assert.deepEqual(error.details, [
+    { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '479.417207ms' },
+  ]);
+});
+
+test('parses structured and prose retry delays', () => {
+  assert.deepEqual(retryHint('{"retryDelay":"12s"}'), { retryDelay: '12s', retryAfter: 12 });
+  assert.deepEqual(retryHint('{"quotaResetDelay":"1m30.5s"}'), { retryDelay: '1m30.5s', retryAfter: 91 });
+  assert.deepEqual(retryHint('{"retryDelay":"2s","quotaResetDelay":"9s"}'), { retryDelay: '2s', retryAfter: 2 });
+  assert.deepEqual(retryHint('quota exhausted, reset after 1 minute'), { retryDelay: '60s', retryAfter: 60 });
+  assert.equal(retryHint('quota exhausted'), undefined);
+});
+
+test('rejects candidateCount above 1', async () => {
+  const response = await post('gemini-4-neon', 'generateContent', {
+    ...user({ text: 'hi' }),
+    generationConfig: { candidateCount: 2 },
+  });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error.message, /one candidate/u);
+});
+
+test('accepts maxOutputTokens, temperature and candidateCount 1', async () => {
+  const response = await post('gemini-4-neon', 'generateContent', {
+    ...user({ text: 'hi' }),
+    generationConfig: { maxOutputTokens: 100, temperature: 0.2, candidateCount: 1 },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).candidates[0].content.parts[0].text, 'Hello world');
+});
+
+test('truncates the reply at the earliest stop sequence', async () => {
+  const response = await post('gemini-4-neon', 'generateContent', {
+    ...user({ text: 'hi' }),
+    generationConfig: { stopSequences: ['rld', ' wo'] },
+  });
+  assert.equal(response.status, 200);
+  const candidate = (await response.json()).candidates[0];
+  assert.equal(candidate.content.parts[0].text, 'Hello');
+  assert.equal(candidate.finishReason, 'STOP');
+});
+
+test('applies a stop sequence that spans streamed chunks', async () => {
+  const response = await post('gemini-4-neon', 'streamGenerateContent', {
+    ...user({ text: 'hi' }),
+    generation_config: { stop_sequences: ['lo w'] },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await streamedText(response), { text: 'Hel', finishReason: 'STOP' });
+});
+
+test('StopFilter holds back only a possible stop prefix', () => {
+  const filter = new StopFilter(['END']);
+  assert.equal(filter.push('abcE'), 'ab');
+  assert.equal(filter.push('Nx'), 'cE');
+  assert.equal(filter.push('yEND tail'), 'Nxy');
+  assert.equal(filter.stopped, true);
+  assert.equal(filter.push('more'), '');
+  assert.equal(new StopFilter([]).push('free'), 'free');
+});
+
+test('rejects a missing X-Agy-Account with 400', async () => {
+  const response = await post('gemini-4-neon', 'generateContent', user({ text: 'hi' }), null);
+  assert.equal(response.status, 400);
+  const blank = await post('gemini-4-neon', 'generateContent', user({ text: 'hi' }), '  ');
+  assert.equal(blank.status, 400);
+});
+
+test('returns 503 for an X-Agy-Account the pool does not have', async () => {
+  const response = await post('gemini-4-neon', 'generateContent', user({ text: 'hi' }), 'helium@example.com');
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error.status, 'UNAVAILABLE');
+});
+
+test('serves no model list', async () => {
+  const response = await fetch(`http://127.0.0.1:${pool.port}/v1/models`);
+  assert.equal(response.status, 404);
+});
+
+test('backs off restarts after consecutive startup failures', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(restartDelay), [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
 });
 
 test('sends session/cancel when the client disconnects mid-stream', async () => {
+  const since = calls.length;
   const first = await new Promise<string>((resolve, reject) => {
     const outgoing = request(
       {
@@ -145,9 +309,8 @@ test('sends session/cancel when the client disconnects mid-stream', async () => 
     outgoing.end(JSON.stringify(user({ text: 'SLOW' })));
   });
   assert.match(first, /^data: .*"partial"/u);
-  const entries = await eventually((all) => all.some((entry) => entry.method === 'session/cancel'));
-  const cancelled = entries.find((entry) => entry.method === 'session/cancel')?.params?.sessionId;
-  await eventually((all) =>
-    all.some((entry) => entry.method === 'session/close' && entry.params?.sessionId === cancelled),
-  );
+  const [closed] = await acknowledged('session/close', since);
+  const entries = await logged();
+  const cancelled = entries.findLast((entry) => entry.method === 'session/cancel')?.params?.sessionId;
+  assert.equal(cancelled, closed?.sessionId);
 });

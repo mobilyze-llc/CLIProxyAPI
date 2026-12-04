@@ -1,6 +1,6 @@
 # agy-pool
 
-A loopback HTTP sidecar that serves Gemini `generateContent` and `streamGenerateContent` from
+A loopback HTTP sidecar on `127.0.0.1` that serves Gemini `generateContent` and `streamGenerateContent` from
 one warm `agy acp` process per Google account. CLIProxyAPI's `agy-pool` executor sends each
 request here with `X-Agy-Account: <email>`, and this server sends it to that account's process.
 
@@ -10,7 +10,6 @@ Requires Node 22.18 or newer. It has no npm dependencies.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AGY_POOL_HOST` | `127.0.0.1` | Listen address |
 | `AGY_POOL_PORT` | `8321` | Listen port |
 | `AGY_BIN` | required | The resolved `agy` binary, not the `mise` shim |
 | `AGY_POOL_PROFILES_DIR` | required | Parent of one `HOME` directory per account |
@@ -44,14 +43,24 @@ Add one auth file per account to the auth directory. A higher `priority` drains 
 ## Behaviour
 
 - `GET /health` lists each account's readiness and restart count.
-- `GET /v1/models` lists `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon`, and one ID
-  per effort level. A base ID uses the request's `thinkingLevel`, or low, medium and high
+- The models are `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon`, and one ID per
+  effort level. A base ID uses the request's `thinkingLevel`, or low, medium and high
   respectively when there is none.
+- Request fields are read in camelCase or snake_case, such as `generationConfig` or
+  `generation_config`.
 - Each request opens a new ACP session and closes it afterwards. The session's files under
   `.gemini/antigravity-cli` are then deleted.
 - A request with `responseJsonSchema`, `responseSchema` or `responseMimeType: application/json`
   is checked locally. An invalid reply gets one repair prompt in the same session, and a second
   invalid reply returns `422`.
-- An ACP quota error returns `429` with `Retry-After` when the error states a delay.
-- Tool declarations, non-image inline data and non-text output modalities return `400`.
+- An ACP quota error returns `429`. When the error states a delay (`retryDelay`,
+  `quotaResetDelay` or prose such as "retry in 42s"), the reply carries a `RetryInfo` detail with
+  the exact delay and a `Retry-After` header in whole seconds.
+- `stopSequences` truncate the reply at the earliest match. `maxOutputTokens` and `temperature`
+  are accepted and ignored, because ACP has no such settings.
+- Tool declarations, non-image inline data, non-text output modalities and `candidateCount`
+  above 1 return `400`.
+- A missing `X-Agy-Account` returns `400`. An account the pool does not have returns `503`, so
+  CLIProxyAPI moves to its next account.
 - A worker that exits or writes a non-JSON line fails its open requests and restarts alone.
+  Restarts after consecutive startup failures back off from 1 to 30 seconds.

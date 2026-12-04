@@ -727,7 +727,20 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 	return oauthGrantFingerprint(accessToken, refreshToken, email, accountID)
 }
 
+func (h *Handler) antigravityOAuthDisabled() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cfg != nil && h.cfg.AgyPool.DisableAntigravityOAuth
+}
+
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	if h.antigravityOAuthDisabled() {
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": coreauth.ErrAntigravityOAuthDisabled.Error()})
+		return
+	}
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -810,6 +823,10 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
+		if h.antigravityOAuthDisabled() {
+			SetOAuthSessionError(state, coreauth.ErrAntigravityOAuthDisabled.Error())
+			return
+		}
 		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
 		if errToken != nil {
 			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
