@@ -46,6 +46,9 @@ function prompt(id, { sessionId, prompt: blocks }) {
     });
   } else if (text.includes('QUOTA') && (!text.includes('QUOTA:') || text.includes(`QUOTA:${profile}`))) {
     write({ id, error: { code: -32000, message: 'RESOURCE_EXHAUSTED: quota exhausted, retry in 42s' } });
+  } else if (text.includes('MIDFAIL')) {
+    chunk(sessionId, 'partial');
+    write({ id, error: { code: -32603, message: 'agent crashed' } });
   } else if (text.includes('SLOW')) {
     chunk(sessionId, 'partial');
     waiting.set(sessionId, id);

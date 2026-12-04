@@ -14,6 +14,7 @@ let pool: Awaited<ReturnType<typeof startPool>>;
 type Call = { method: string; sessionId?: string; settled: Promise<unknown> };
 const calls: Call[] = [];
 const callWaiters: (() => void)[] = [];
+let setModelGate: Promise<void> | undefined;
 
 before(async () => {
   profilesDir = await mkdtemp(join(tmpdir(), 'agy-pool-'));
@@ -26,27 +27,39 @@ before(async () => {
   const worker = pool.workers.get(email);
   assert.ok(worker);
   const call = worker.call.bind(worker);
-  worker.call = (method, params) => {
-    const pending = call(method, params);
+  const record = (method: string, params: Record<string, unknown>, settled: Promise<unknown>) => {
     const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
-    calls.push({ method, sessionId, settled: pending.catch(() => undefined) });
+    calls.push({ method, sessionId, settled: settled.catch(() => undefined) });
     for (const wake of callWaiters.splice(0)) wake();
+  };
+  worker.call = (method, params) => {
+    const gate = method === 'session/set_model' ? setModelGate : undefined;
+    const pending = gate === undefined ? call(method, params) : gate.then(() => call(method, params));
+    record(method, params, pending);
     return pending;
+  };
+  const notify = worker.notify.bind(worker);
+  worker.notify = (method, params) => {
+    notify(method, params);
+    record(method, params, Promise.resolve());
   };
   await worker.ready;
 });
 
 after(() => pool.close());
 
-async function acknowledged(method: string, since: number, count = 1): Promise<Call[]> {
+async function called(method: string, since: number, count = 1): Promise<Call[]> {
   for (;;) {
     const matching = calls.slice(since).filter((each) => each.method === method);
-    if (matching.length >= count) {
-      await Promise.all(matching.map((each) => each.settled));
-      return matching;
-    }
+    if (matching.length >= count) return matching;
     await new Promise<void>((resolve) => callWaiters.push(resolve));
   }
+}
+
+async function acknowledged(method: string, since: number, count = 1): Promise<Call[]> {
+  const matching = await called(method, since, count);
+  await Promise.all(matching.map((each) => each.settled));
+  return matching;
 }
 
 type Logged = { pid: number; method?: string; params?: { sessionId?: string; prompt?: unknown[] } };
@@ -313,4 +326,35 @@ test('sends session/cancel when the client disconnects mid-stream', async () => 
   const entries = await logged();
   const cancelled = entries.findLast((entry) => entry.method === 'session/cancel')?.params?.sessionId;
   assert.equal(cancelled, closed?.sessionId);
+});
+
+test('aborts the stream when ACP fails after the first chunk', async () => {
+  const response = await post('gemini-4-neon', 'streamGenerateContent', user({ text: 'MIDFAIL' }));
+  assert.equal(response.status, 200);
+  await assert.rejects(response.text());
+});
+
+test('sends no prompt when the client disconnects before the model is set', async () => {
+  const since = calls.length;
+  let open = () => {};
+  setModelGate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const outgoing = request({
+    host: '127.0.0.1',
+    port: pool.port,
+    method: 'POST',
+    path: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+    headers: { 'content-type': 'application/json', 'x-agy-account': email },
+  });
+  outgoing.on('error', () => undefined);
+  outgoing.end(JSON.stringify(user({ text: 'hi' })));
+  const [created] = await called('session/set_model', since);
+  outgoing.destroy();
+  await called('session/cancel', since);
+  setModelGate = undefined;
+  open();
+  const [closed] = await acknowledged('session/close', since);
+  assert.equal(closed?.sessionId, created?.sessionId);
+  assert.equal(calls.slice(since).filter((each) => each.method === 'session/prompt').length, 0);
 });

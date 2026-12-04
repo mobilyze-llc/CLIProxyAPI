@@ -691,14 +691,15 @@ async function generate(
   stream: boolean,
 ) {
   const turn = translate(await readJson(request), urlModel);
-  await worker.ready;
   let sessionId: string | undefined;
-  let cancelled = false;
+  let cancelled = response.destroyed;
   response.on('close', () => {
     if (response.writableFinished) return;
     cancelled = true;
     if (sessionId !== undefined) worker.notify('session/cancel', { sessionId });
   });
+  await worker.ready;
+  if (cancelled) return;
   try {
     const session = await worker.call('session/new', { cwd: worker.workspace, mcpServers: [] });
     const id = isRecord(session) ? session.sessionId : undefined;
@@ -706,12 +707,13 @@ async function generate(
     sessionId = id;
     if (cancelled) return;
     await worker.call('session/set_model', { sessionId, modelId: turn.model });
+    if (cancelled) return;
     if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
     else await plain(worker, response, sessionId, turn, stream, () => cancelled);
   } catch (error) {
     if (cancelled) return;
     if (!response.headersSent) sendError(response, httpError(error));
-    else response.end();
+    else response.destroy(error instanceof Error ? error : new Error(String(error)));
   } finally {
     if (sessionId !== undefined) {
       const closed = sessionId;
