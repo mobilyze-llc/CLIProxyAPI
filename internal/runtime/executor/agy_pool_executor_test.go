@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -81,6 +82,32 @@ func TestAgyPoolExecutorSendsAccountHeaderDirectly(t *testing.T) {
 	}
 	if auth.Attributes["api_key"] != "stale" || auth.ProxyURL != "" {
 		t.Fatalf("Execute mutated the caller's auth: %+v", auth)
+	}
+}
+
+func TestAgyPoolExecutorPassesImageRepliesThrough(t *testing.T) {
+	for name, body := range map[string]string{
+		"inlineData":   `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]},"index":0,"finishReason":"STOP"}],"modelVersion":"gemini-nano-banana-2.1"}`,
+		"IMAGE_SAFETY": `{"candidates":[{"content":{"role":"model","parts":[]},"index":0,"finishReason":"IMAGE_SAFETY"}],"modelVersion":"gemini-nano-banana-2.1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			req, opts := agyPoolRequest()
+			req.Model = "gemini-nano-banana-2.1"
+			exec := NewAgyPoolExecutor(&config.Config{AgyPool: config.AgyPoolConfig{BaseURL: server.URL}})
+			resp, err := exec.Execute(context.Background(), agyPoolAuth("agy", "elitman@example.com"), req, opts)
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+			if !strings.Contains(string(resp.Payload), name) {
+				t.Fatalf("payload = %s, want %s", resp.Payload, name)
+			}
+		})
 	}
 }
 

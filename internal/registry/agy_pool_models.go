@@ -10,8 +10,14 @@ var agyPoolFamilies = []struct {
 	{"gemini-4-carbon", "Gemini 4 Carbon", []string{"low", "medium", "high"}, 65536},
 }
 
+var agyPoolImageModels = []struct{ id, name string }{
+	{"gemini-3.1-flash-image", "Gemini 3.1 Flash Image"},
+	{"gemini-nano-banana-2.1", "Gemini Nano Banana 2.1"},
+	{"gemini-3-pro-image-preview", "Gemini 3 Pro Image Preview"},
+}
+
 // GetAgyPoolModels returns the models the agy ACP sidecar serves: each family's base ID,
-// which takes a thinking level, and one ID per level.
+// which takes a thinking level, one ID per level, and the image models.
 func GetAgyPoolModels() []*ModelInfo {
 	var models []*ModelInfo
 	for _, family := range agyPoolFamilies {
@@ -21,6 +27,11 @@ func GetAgyPoolModels() []*ModelInfo {
 		for _, level := range family.levels {
 			models = append(models, agyPoolModel(family.id+"-"+level, family.name+" ("+level+")", family.outputLimit))
 		}
+	}
+	for _, image := range agyPoolImageModels {
+		model := agyPoolModel(image.id, image.name, 65536)
+		model.SupportedOutputModalities = []string{"TEXT", "IMAGE"}
+		models = append(models, model)
 	}
 	return models
 }
