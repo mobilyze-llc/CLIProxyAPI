@@ -845,6 +845,8 @@ async function generate(
   response: ServerResponse,
   urlModel: string,
   stream: boolean,
+  usage: () => Promise<RawAccountUsage>,
+  now: () => number,
 ) {
   const body = await readJson(request);
   const turn = imageModelIds.includes(urlModel) ? translateImage(body) : translate(body, urlModel);
@@ -866,8 +868,9 @@ async function generate(
     const modelId = 'aspectRatio' in turn ? imageOrchestratorModel : turn.model;
     await worker.call('session/set_model', { sessionId, modelId });
     if (cancelled) return;
-    if ('aspectRatio' in turn) await generateImage(worker, response, sessionId, turn, urlModel, stream, () => cancelled);
-    else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
+    if ('aspectRatio' in turn) {
+      await generateImage(worker, response, sessionId, turn, urlModel, stream, () => cancelled, usage, now);
+    } else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
     else await plain(worker, response, sessionId, turn, stream, () => cancelled);
   } catch (error) {
     if (cancelled) return;
@@ -996,6 +999,42 @@ function quotaFailures(value: Json | undefined): JsonObject[] {
 
 const quotaPattern = /RESOURCE_EXHAUSTED|\b429\b|quota/iu;
 
+const metadataUpdates = new Set<Json | undefined>([
+  'available_commands_update',
+  'config_option_update',
+  'current_mode_update',
+  'session_info_update',
+  'usage_update',
+  'user_message_chunk',
+  'agent_thought_chunk',
+]);
+
+async function exhaustedGemini(usage: () => Promise<RawAccountUsage>, now: number) {
+  let read: RawAccountUsage;
+  try {
+    read = await usage();
+  } catch {
+    return undefined;
+  }
+  const exhausted = read.groups.flatMap((group) =>
+    group.buckets.filter(
+      (bucket) =>
+        !bucket.disabled &&
+        typeof bucket.remainingFraction === 'number' &&
+        bucket.remainingFraction <= 0 &&
+        (/^gemini/iu.test(bucket.bucketId ?? '') ||
+          /gemini/iu.test(`${group.displayName ?? ''} ${group.description ?? ''}`)),
+    ),
+  );
+  if (exhausted.length === 0) return undefined;
+  const resetMs = Math.max(...exhausted.map((bucket) => Date.parse(bucket.resetTime ?? '')).filter((ms) => ms > now));
+  const names = exhausted.map((bucket) => bucket.description ?? bucket.displayName ?? bucket.bucketId ?? 'unnamed');
+  return {
+    message: `agy account quota exhausted: ${names.join(', ')}`,
+    retry: resetMs > now ? secondsHint((resetMs - now) / 1000) : undefined,
+  };
+}
+
 const imageRefusal =
   /IMAGE_SAFETY|content safety|safety (?:polic(?:y|ies)|filters?)|content polic(?:y|ies)|prohibited content|violates?\b.*\b(?:safety|content)\b.*\bpolic(?:y|ies)|refused? to generate|blocked by\b.*\b(?:safety|content)\b/iu;
 
@@ -1041,6 +1080,8 @@ async function generateImage(
   urlModel: string,
   stream: boolean,
   cancelled: () => boolean,
+  usage: () => Promise<RawAccountUsage>,
+  now: () => number,
 ) {
   const requestId = randomUUID();
   const imageName = `out_${requestId.slice(0, 8)}`;
@@ -1062,16 +1103,32 @@ async function generateImage(
       aspect_ratio: turn.aspectRatio,
       ...(imagePaths.length > 0 ? { image_paths: imagePaths } : {}),
     };
+    let agentText = '';
     const notes: string[] = [];
+    const said: string[] = [];
+    const saidRaw: string[] = [];
     const saved: string[] = [];
     let quota: { message: string; text: string } | undefined;
     const failures = new Map<string, JsonObject>();
     const result = await worker.prompt(
       sessionId,
       [{ type: 'text', text: `Call generate_image once with these arguments, then call finish:\n${JSON.stringify(args)}` }],
-      (text) => notes.push(text),
+      (text) => {
+        agentText += text;
+      },
       (update) => {
-        if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
+        const { sessionUpdate, ...rest } = update;
+        if (sessionUpdate !== 'tool_call' && sessionUpdate !== 'tool_call_update') {
+          if (metadataUpdates.has(sessionUpdate)) return;
+          if (sessionUpdate !== 'agent_message_chunk') {
+            const text = stringLeaves(rest).join('\n');
+            notes.push(text);
+            said.push(text);
+            saidRaw.push(JSON.stringify(rest));
+          }
+          for (const failure of quotaFailures(rest)) failures.set(JSON.stringify(failure), failure);
+          return;
+        }
         const output = [...stringLeaves(update.content), ...stringLeaves(update.rawOutput)].join('\n');
         notes.push(output);
         const text = [output, JSON.stringify(update.rawOutput ?? null), JSON.stringify(update.content ?? null)].join('\n');
@@ -1092,12 +1149,35 @@ async function generateImage(
       const data = await readFile(path);
       const part = { inlineData: { mimeType: imageMimeType(data, path), data: data.toString('base64') } };
       body = imageResponse(urlModel, [part], 'STOP', result);
-    } else if (quota !== undefined) {
-      throw new HttpError(429, quota.message, retryHint(quota.text), [...failures.values()]);
-    } else if (result.stopReason === 'refusal' || imageRefusal.test(notes.join('\n'))) {
-      body = imageResponse(urlModel, [], 'IMAGE_SAFETY', result);
     } else {
-      throw new HttpError(502, 'generate_image produced no image');
+      if (agentText !== '') {
+        notes.push(agentText);
+        said.push(agentText);
+        for (const failure of quotaFailures(agentText)) failures.set(JSON.stringify(failure), failure);
+      }
+      const refused = result.stopReason === 'refusal' || imageRefusal.test(notes.join('\n'));
+      const saidText = [...said, ...saidRaw].join('\n');
+      if (quota === undefined && !refused && quotaPattern.test(saidText)) {
+        quota = { message: said.join('\n').trim() || 'agy hit a quota limit', text: saidText };
+      }
+      if (quota === undefined && refused) {
+        body = imageResponse(urlModel, [], 'IMAGE_SAFETY', result);
+      } else {
+        const retry = quota === undefined ? undefined : retryHint(quota.text);
+        const exhausted = retry === undefined ? await exhaustedGemini(usage, now()) : undefined;
+        const message = quota?.message ?? exhausted?.message;
+        if (message !== undefined) {
+          throw new HttpError(429, message, retry ?? exhausted?.retry, [...failures.values()]);
+        }
+        const trimmed = notes.map((each) => each.trim()).filter(Boolean).join('\n');
+        console.error(
+          `generate_image for ${worker.email} produced no image: stopReason=${result.stopReason} notes=${JSON.stringify(trimmed)}`,
+        );
+        throw new HttpError(
+          502,
+          `generate_image produced no image: stopReason=${result.stopReason}${trimmed === '' ? '' : `\n${trimmed}`}`,
+        );
+      }
     }
   } finally {
     await rm(inputDir, { recursive: true, force: true });
@@ -1314,7 +1394,8 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     const model = decodeURIComponent(action[1] ?? '');
     const worker = (imageModelIds.includes(model) ? imageWorkers : workers).get(account);
     if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
-    await generate(worker, request, response, model, action[2] === 'streamGenerateContent');
+    const stream = action[2] === 'streamGenerateContent';
+    await generate(worker, request, response, model, stream, () => usage(account, worker), now);
   };
 
   const server = createServer((request, response) => {

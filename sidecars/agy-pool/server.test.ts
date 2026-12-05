@@ -528,6 +528,40 @@ test('maps a generate_image quota failure to 429 with Retry-After', async () => 
   assert.equal(response.headers.get('retry-after'), '42');
 });
 
+test('maps the orchestrator quota notice in agent text to 429 with Retry-After', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'NOTEQUOTA' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '204824');
+  const { error } = await response.json();
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.equal(
+    error.message,
+    '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 56h53m44s.',
+  );
+  assert.deepEqual(error.details, [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '204824s' }]);
+});
+
+test('maps a quota error in a non-tool session update to 429 with RetryInfo and QuotaFailure', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'UPDATEQUOTA' }));
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '9');
+  const { error } = await response.json();
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.deepEqual(error.details, [
+    { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '9s' },
+    quotaFailure,
+  ]);
+});
+
+test('returns 502 with stopReason and trimmed notes, ignoring quota in prompt echoes and titles', async () => {
+  const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'NOTESONLY quota' }));
+  assert.equal(response.status, 502);
+  assert.equal(
+    (await response.json()).error.message,
+    'generate_image produced no image: stopReason=end_turn\nI could not make the image.',
+  );
+});
+
 test('ignores a generated path outside the session brain directory', async () => {
   const response = await post('gemini-nano-banana-2.1', 'generateContent', user({ text: 'ESCAPE' }));
   assert.equal(response.status, 502);
@@ -914,5 +948,50 @@ describe('GET /usage', () => {
         },
       ],
     });
+  });
+
+  const postImage = (text: string) =>
+    fetch(`http://127.0.0.1:${usagePool.port}/v1beta/models/gemini-nano-banana-2.1:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-agy-account': other },
+      body: JSON.stringify(user({ text })),
+    });
+
+  const weeklyGroups = (gemini: number, thirdParty: number) => [
+    {
+      name: 'Gemini',
+      buckets: [
+        { id: 'gemini-weekly', remaining_fraction: gemini, reset_time: '2026-12-08T06:04:26Z' },
+        { id: 'gemini-5h', remaining_fraction: 1, disabled: true },
+      ],
+    },
+    { name: 'Third party', buckets: [{ id: '3p-weekly', remaining_fraction: thirdParty, reset_time: '2026-12-06T00:00:00Z' }] },
+  ];
+
+  test('maps an image with no output to 429 when a Gemini usage bucket is exhausted', async () => {
+    clock = Date.parse('2026-12-05T09:10:42Z');
+    await fixture('helium', { stdout: envelope(weeklyGroups(0, 1)) });
+    const response = await postImage('CANTGEN');
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '248024');
+    const { error } = await response.json();
+    assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+    assert.deepEqual(error.details, [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '248024s' }]);
+  });
+
+  test('keeps 502 when only a non-Gemini usage bucket is exhausted', async () => {
+    expireCache();
+    await fixture('helium', { stdout: envelope(weeklyGroups(0.5, 0)) });
+    const response = await postImage('CANTGEN');
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error.message, /^generate_image produced no image: stopReason=end_turn\n/u);
+  });
+
+  test('keeps IMAGE_SAFETY with HTTP 200 when a Gemini usage bucket is exhausted', async () => {
+    expireCache();
+    await fixture('helium', { stdout: envelope(weeklyGroups(0, 1)) });
+    const response = await postImage('REFUSE');
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).candidates[0].finishReason, 'IMAGE_SAFETY');
   });
 });
