@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -215,7 +215,35 @@ function prompt(id, { sessionId, prompt: blocks }) {
   }
 }
 
-createInterface({ input: process.stdin }).on('line', (line) => {
+async function usageCommand() {
+  const hold = join(process.env.HOME, 'usage.hold');
+  appendFileSync(
+    join(process.env.HOME, 'usage.log'),
+    `${JSON.stringify({
+      args: process.argv.slice(2),
+      cwd: process.cwd(),
+      home: process.env.HOME,
+      tokenStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE,
+      acpStorage: process.env.AGY_ACP_FORCE_FILE_STORAGE,
+    })}\n`,
+  );
+  await new Promise((resolve) => {
+    const release = () => {
+      if (existsSync(hold)) return;
+      watcher.close();
+      resolve();
+    };
+    const watcher = watch(process.env.HOME, release);
+    release();
+  });
+  const fixture = JSON.parse(readFileSync(join(process.env.HOME, 'usage.json'), 'utf8'));
+  process.stdout.write(fixture.stdout ?? '');
+  process.stderr.write(fixture.stderr ?? '');
+  process.exitCode = fixture.code ?? 0;
+}
+
+if (process.argv[2] === 'usage') await usageCommand();
+else createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   appendFileSync(log, `${JSON.stringify({ pid: process.pid, ...message })}\n`);
   const { id, method, params } = message;

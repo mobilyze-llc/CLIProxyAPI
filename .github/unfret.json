@@ -8,6 +8,8 @@
       "e2e/",
       "MOBILYZE.md",
       "internal/api/handlers/management/agy_pool_oauth_test.go",
+      "internal/api/handlers/management/agy_pool_quota.go",
+      "internal/api/handlers/management/agy_pool_quota_test.go",
       "internal/api/server_muse_code_models.go",
       "internal/api/server_muse_code_models_test.go",
       "internal/auth/claude/oauth_usage.go",

@@ -126,6 +126,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	if host != nil {
 		quota.pluginIDs = host.QuotaProviderPluginIDs(c.Request.Context())
 	}
+	quota.pluginIDs = h.withAgyPoolQuota(quota.pluginIDs)
 	auths := h.authManager.List()
 	observedAt := time.Now().UTC()
 	cooldownsKnown := !h.authManager.HomeEnabled()
