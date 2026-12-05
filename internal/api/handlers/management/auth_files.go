@@ -877,6 +877,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["siwc_expires_at"] = expiry.UTC().Format(time.RFC3339)
 		}
 	}
+	h.applyAgyPoolCompatEntry(entry, auth, quota)
 	return entry
 }
 

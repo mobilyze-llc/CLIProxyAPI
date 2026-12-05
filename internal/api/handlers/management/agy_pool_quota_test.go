@@ -17,9 +17,13 @@ import (
 const agyPoolElitmanUsage = `{"groups":[{"displayName":"Gemini","description":"Gemini models","buckets":[` +
 	`{"bucketId":"daily","displayName":"Daily","window":"daily","remainingFraction":0,"resetTime":"2026-12-05T00:00:00Z"}]}]}`
 
+const agyPoolAllBucketsUsage = `{"groups":[{"displayName":"Gemini","buckets":[` +
+	`{"bucketId":"daily","remainingFraction":0},{"bucketId":"off","remainingFraction":0.5,"disabled":true}]}]}`
+
 type agyPoolSidecarStub struct {
 	mu       sync.Mutex
 	accounts []string
+	uris     []string
 	replies  map[string]func(http.ResponseWriter)
 }
 
@@ -27,6 +31,7 @@ func (s *agyPoolSidecarStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	account := r.Header.Get("X-Agy-Account")
 	s.mu.Lock()
 	s.accounts = append(s.accounts, account)
+	s.uris = append(s.uris, r.URL.RequestURI())
 	reply := s.replies[account]
 	s.mu.Unlock()
 	if r.Method != http.MethodGet || r.URL.Path != "/usage" || reply == nil {
@@ -43,6 +48,12 @@ func (s *agyPoolSidecarStub) seen() []string {
 	return append([]string(nil), s.accounts...)
 }
 
+func (s *agyPoolSidecarStub) seenURIs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.uris...)
+}
+
 func agyPoolReply(status int, body string) func(http.ResponseWriter) {
 	return func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
@@ -54,10 +65,12 @@ func agyPoolReply(status int, body string) func(http.ResponseWriter) {
 func newAgyPoolSidecarStub(t *testing.T) (*agyPoolSidecarStub, string) {
 	t.Helper()
 	stub := &agyPoolSidecarStub{replies: map[string]func(http.ResponseWriter){
-		"elitman@example.com": agyPoolReply(http.StatusOK, agyPoolElitmanUsage),
-		"helium@example.com":  agyPoolReply(http.StatusOK, `{"groups":[]}`),
-		"broken@example.com":  agyPoolReply(http.StatusBadGateway, `{"error":{"code":502,"message":"agy usage exited with 1"}}`),
-		"garbled@example.com": agyPoolReply(http.StatusOK, `{"groups":`),
+		"elitman@example.com":  agyPoolReply(http.StatusOK, agyPoolElitmanUsage),
+		"helium@example.com":   agyPoolReply(http.StatusOK, `{"groups":[]}`),
+		"broken@example.com":   agyPoolReply(http.StatusBadGateway, `{"error":{"code":502,"message":"agy usage exited with 1"}}`),
+		"garbled@example.com":  agyPoolReply(http.StatusOK, `{"groups":`),
+		"all@example.com":      agyPoolReply(http.StatusOK, agyPoolAllBucketsUsage),
+		"nogroups@example.com": agyPoolReply(http.StatusOK, `{"buckets":[]}`),
 	}}
 	server := httptest.NewServer(stub)
 	t.Cleanup(server.Close)
@@ -75,6 +88,9 @@ func newAgyPoolQuotaRouter(t *testing.T, baseURL string) (*gin.Engine, map[strin
 		{ID: "agy-broken", Provider: "agy-pool", Metadata: map[string]any{"email": "broken@example.com"}},
 		{ID: "agy-garbled", Provider: "agy-pool", Metadata: map[string]any{"email": "garbled@example.com"}},
 		{ID: "agy-noemail", Provider: "agy-pool", Metadata: map[string]any{}},
+		{ID: "agy-all", Provider: "agy-pool", Metadata: map[string]any{"email": "all@example.com"}},
+		{ID: "agy-nogroups", Provider: "agy-pool", Metadata: map[string]any{"email": "nogroups@example.com"}},
+		{ID: "agy-project", Provider: "agy-pool", Metadata: map[string]any{"email": "project@example.com", "project_id": "my-project", "priority": float64(7)}},
 		{ID: "codex-other", Provider: "codex", Metadata: map[string]any{"email": "elitman@example.com"}},
 	}
 	for _, auth := range credentials {
@@ -103,6 +119,8 @@ func newAgyPoolQuotaRouter(t *testing.T, baseURL string) (*gin.Engine, map[strin
 	v8.POST("/credentials/refresh", h.RefreshAuthFiles)
 	v8.GET("/plugins/:id/quota", h.GetPluginQuota)
 	v8.POST("/plugins/:id/quota", h.FetchPluginQuota)
+	v8.POST("/requests/api-call", h.APICall)
+	router.POST("/v0/management/api-call", h.APICall)
 	router.GET("/v0/management/auth-files", h.ListAuthFiles)
 	router.GET("/v0/management/plugins/:id/quota", h.GetPluginQuota)
 	router.POST("/v0/management/plugins/:id/quota", h.FetchPluginQuota)
@@ -147,17 +165,19 @@ func agyPoolListEntry(t *testing.T, router *gin.Engine, target, id string) map[s
 func TestAgyPoolCredentialsAdvertiseQuotaWhenBaseURLIsConfigured(t *testing.T) {
 	_, baseURL := newAgyPoolSidecarStub(t)
 	for _, tc := range []struct {
-		name       string
-		baseURL    string
-		target     string
-		wantQuota  bool
-		wantPlugin bool
+		name         string
+		baseURL      string
+		target       string
+		wantQuota    bool
+		wantPluginID bool
+		wantProvider string
 	}{
-		{name: "v8 configured", baseURL: baseURL, target: "/v8/management/credentials", wantQuota: true, wantPlugin: true},
-		{name: "v0 configured", baseURL: baseURL, target: "/v0/management/auth-files", wantQuota: true},
-		{name: "v8 unconfigured", target: "/v8/management/credentials"},
-		{name: "v0 unconfigured", target: "/v0/management/auth-files"},
-		{name: "v8 non-http base URL", baseURL: "unix:///tmp/agy.sock", target: "/v8/management/credentials"},
+		{name: "v8 configured", baseURL: baseURL, target: "/v8/management/credentials", wantQuota: true, wantPluginID: true, wantProvider: "agy-pool"},
+		{name: "v0 configured", baseURL: baseURL, target: "/v0/management/auth-files", wantQuota: true, wantProvider: "antigravity"},
+		{name: "v8 unconfigured", target: "/v8/management/credentials", wantProvider: "agy-pool"},
+		{name: "v0 unconfigured", target: "/v0/management/auth-files", wantProvider: "agy-pool"},
+		{name: "v8 non-http base URL", baseURL: "unix:///tmp/agy.sock", target: "/v8/management/credentials", wantProvider: "agy-pool"},
+		{name: "v0 non-http base URL", baseURL: "unix:///tmp/agy.sock", target: "/v0/management/auth-files", wantProvider: "agy-pool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router, _ := newAgyPoolQuotaRouter(t, tc.baseURL)
@@ -165,16 +185,52 @@ func TestAgyPoolCredentialsAdvertiseQuotaWhenBaseURLIsConfigured(t *testing.T) {
 			if got := entry["supports_quota"] == true; got != tc.wantQuota {
 				t.Fatalf("supports_quota = %v, want %v: %v", entry["supports_quota"], tc.wantQuota, entry)
 			}
-			if tc.wantQuota && entry["quota_provider"] != "agy-pool" {
-				t.Fatalf("quota_provider = %v, want agy-pool", entry["quota_provider"])
+			wantQuotaProvider, wantPluginID := any(nil), any(nil)
+			if tc.wantQuota {
+				wantQuotaProvider = "agy-pool"
 			}
-			if got := entry["quota_plugin_id"] == "agy-pool"; got != tc.wantPlugin {
-				t.Fatalf("quota_plugin_id = %v, want agy-pool %v", entry["quota_plugin_id"], tc.wantPlugin)
+			if tc.wantPluginID {
+				wantPluginID = "agy-pool"
 			}
-			if other := agyPoolListEntry(t, router, tc.target, "codex-other"); other["supports_quota"] != nil {
-				t.Fatalf("codex credential supports_quota = %v, want absent", other["supports_quota"])
+			if entry["quota_provider"] != wantQuotaProvider || entry["quota_plugin_id"] != wantPluginID {
+				t.Fatalf("quota_provider = %v, quota_plugin_id = %v, want %v / %v", entry["quota_provider"], entry["quota_plugin_id"], wantQuotaProvider, wantPluginID)
+			}
+			if entry["type"] != tc.wantProvider || entry["provider"] != tc.wantProvider {
+				t.Fatalf("type = %v, provider = %v, want %s", entry["type"], entry["provider"], tc.wantProvider)
+			}
+			wantProjectID := any(nil)
+			if tc.wantProvider == "antigravity" {
+				wantProjectID = "agy-pool"
+			}
+			if entry["project_id"] != wantProjectID {
+				t.Fatalf("project_id = %v, want %v", entry["project_id"], wantProjectID)
+			}
+			if other := agyPoolListEntry(t, router, tc.target, "codex-other"); other["supports_quota"] != nil || other["type"] != "codex" {
+				t.Fatalf("codex credential = %v, want type codex without supports_quota", other)
 			}
 		})
+	}
+}
+
+func TestAgyPoolV0ProjectionKeepsCredentialFields(t *testing.T) {
+	_, baseURL := newAgyPoolSidecarStub(t)
+	router, indexes := newAgyPoolQuotaRouter(t, baseURL)
+	entry := agyPoolListEntry(t, router, "/v0/management/auth-files", "agy-project")
+	want := map[string]any{
+		"type":       "antigravity",
+		"provider":   "antigravity",
+		"project_id": "my-project",
+		"auth_index": indexes["agy-project"],
+		"email":      "project@example.com",
+		"priority":   float64(7),
+	}
+	for key, value := range want {
+		if entry[key] != value {
+			t.Fatalf("%s = %v, want %v: %v", key, entry[key], value, entry)
+		}
+	}
+	if entry["supports_quota"] != true || entry["quota_provider"] != "agy-pool" {
+		t.Fatalf("supports_quota = %v, quota_provider = %v, want true / agy-pool", entry["supports_quota"], entry["quota_provider"])
 	}
 }
 
@@ -293,5 +349,126 @@ func TestAgyPoolQuotaReportsMisconfigurationAndSidecarFailures(t *testing.T) {
 				t.Fatalf("%s = %d %s, want %d containing %q", tc.id, rec.Code, rec.Body.String(), tc.want, tc.message)
 			}
 		})
+	}
+}
+
+func agyPoolAPICall(t *testing.T, router *gin.Engine, target, index, method, rawURL string) (*httptest.ResponseRecorder, apiCallResponse) {
+	t.Helper()
+	body := `{"auth_index":"` + index + `","method":"` + method + `","url":"` + rawURL + `",` +
+		`"header":{"Authorization":"Bearer $TOKEN$","Content-Type":"application/json"},"data":"{}"}`
+	rec := serveAgyPoolQuota(router, http.MethodPost, target, body)
+	var inner apiCallResponse
+	if rec.Code == http.StatusOK {
+		if errJSON := json.Unmarshal(rec.Body.Bytes(), &inner); errJSON != nil {
+			t.Fatalf("decode api-call response: %v: %s", errJSON, rec.Body.String())
+		}
+	}
+	return rec, inner
+}
+
+const (
+	agyPoolQuotaSummaryURL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	agyPoolLoadCodeAssist  = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+)
+
+func TestAgyPoolV0APICallReadsQuotaSummaryFromTheSidecar(t *testing.T) {
+	stub, baseURL := newAgyPoolSidecarStub(t)
+	router, indexes := newAgyPoolQuotaRouter(t, baseURL)
+	rec, inner := agyPoolAPICall(t, router, "/v0/management/api-call", indexes["agy-all"], http.MethodPost, agyPoolQuotaSummaryURL)
+	if rec.Code != http.StatusOK || inner.StatusCode != http.StatusOK || inner.Body != agyPoolAllBucketsUsage {
+		t.Fatalf("api-call = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := inner.Header["Content-Type"]; len(got) != 1 || got[0] != "application/json" {
+		t.Fatalf("inner Content-Type = %v", got)
+	}
+	if seen := strings.Join(stub.seen(), ","); seen != "all@example.com" {
+		t.Fatalf("sidecar saw X-Agy-Account %q", seen)
+	}
+	if uris := strings.Join(stub.seenURIs(), ","); uris != "/usage?includeDisabled=1" {
+		t.Fatalf("sidecar saw %q, want /usage?includeDisabled=1", uris)
+	}
+}
+
+func TestAgyPoolV0APICallAnswersLoadCodeAssistLocally(t *testing.T) {
+	stub, baseURL := newAgyPoolSidecarStub(t)
+	router, indexes := newAgyPoolQuotaRouter(t, baseURL)
+	rec, inner := agyPoolAPICall(t, router, "/v0/management/api-call", indexes["agy-elitman"], http.MethodPost, agyPoolLoadCodeAssist)
+	if rec.Code != http.StatusOK || inner.StatusCode != http.StatusNotFound || inner.Body != "{}" {
+		t.Fatalf("api-call = %d %s", rec.Code, rec.Body.String())
+	}
+	if seen := stub.seen(); len(seen) != 0 {
+		t.Fatalf("sidecar was called for loadCodeAssist: %v", seen)
+	}
+}
+
+func TestAgyPoolV0APICallReportsSidecarFailuresAsInnerBadGateway(t *testing.T) {
+	_, baseURL := newAgyPoolSidecarStub(t)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+	for _, tc := range []struct {
+		name, baseURL, id, message string
+	}{
+		{name: "sidecar error", baseURL: baseURL, id: "agy-broken", message: "agy-pool usage returned status 502: agy usage exited with 1"},
+		{name: "invalid JSON", baseURL: baseURL, id: "agy-garbled", message: "agy-pool usage response has no groups array"},
+		{name: "missing groups", baseURL: baseURL, id: "agy-nogroups", message: "agy-pool usage response has no groups array"},
+		{name: "transport error", baseURL: closedURL, id: "agy-elitman", message: "agy-pool usage request failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, indexes := newAgyPoolQuotaRouter(t, tc.baseURL)
+			rec, inner := agyPoolAPICall(t, router, "/v0/management/api-call", indexes[tc.id], http.MethodPost, agyPoolQuotaSummaryURL)
+			if rec.Code != http.StatusOK || inner.StatusCode != http.StatusBadGateway {
+				t.Fatalf("api-call = %d %s, want outer 200 inner 502", rec.Code, rec.Body.String())
+			}
+			var errBody struct {
+				Error string `json:"error"`
+			}
+			if errJSON := json.Unmarshal([]byte(inner.Body), &errBody); errJSON != nil || !strings.Contains(errBody.Error, tc.message) {
+				t.Fatalf("inner body = %s, want error containing %q", inner.Body, tc.message)
+			}
+		})
+	}
+}
+
+func TestAgyPoolV0APICallReportsMisconfiguration(t *testing.T) {
+	_, baseURL := newAgyPoolSidecarStub(t)
+	for _, tc := range []struct {
+		name, baseURL, id, message string
+	}{
+		{name: "no base URL", id: "agy-elitman", message: "agy-pool.base-url must be an http URL"},
+		{name: "no email", baseURL: baseURL, id: "agy-noemail", message: "agy-pool auth has no email"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, indexes := newAgyPoolQuotaRouter(t, tc.baseURL)
+			rec, _ := agyPoolAPICall(t, router, "/v0/management/api-call", indexes[tc.id], http.MethodPost, agyPoolQuotaSummaryURL)
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), tc.message) {
+				t.Fatalf("api-call = %d %s, want 503 containing %q", rec.Code, rec.Body.String(), tc.message)
+			}
+		})
+	}
+}
+
+func TestAgyPoolAPICallFallsThroughOutsideTheV0QuotaSummary(t *testing.T) {
+	stub, baseURL := newAgyPoolSidecarStub(t)
+	router, indexes := newAgyPoolQuotaRouter(t, baseURL)
+	for _, tc := range []struct {
+		name, target, id, method, url string
+	}{
+		{name: "v8 api-call", target: "/v8/management/requests/api-call", id: "agy-elitman", method: http.MethodPost, url: agyPoolQuotaSummaryURL},
+		{name: "GET", target: "/v0/management/api-call", id: "agy-elitman", method: http.MethodGet, url: agyPoolQuotaSummaryURL},
+		{name: "codex credential", target: "/v0/management/api-call", id: "codex-other", method: http.MethodPost, url: agyPoolQuotaSummaryURL},
+		{name: "other host", target: "/v0/management/api-call", id: "agy-elitman", method: http.MethodPost, url: "https://example.com/v1internal:retrieveUserQuotaSummary"},
+		{name: "bare googleapis host", target: "/v0/management/api-call", id: "agy-elitman", method: http.MethodPost, url: "https://googleapis.com/v1internal:loadCodeAssist"},
+		{name: "unmatched path", target: "/v0/management/api-call", id: "agy-elitman", method: http.MethodPost, url: "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, _ := agyPoolAPICall(t, router, tc.target, indexes[tc.id], tc.method, tc.url)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "auth token") {
+				t.Fatalf("api-call = %d %s, want the ordinary $TOKEN$ resolution failure", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if seen := stub.seen(); len(seen) != 0 {
+		t.Fatalf("sidecar was called for a passthrough api-call: %v", seen)
 	}
 }

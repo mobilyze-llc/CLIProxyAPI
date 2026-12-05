@@ -24,12 +24,24 @@ type UsageBucket = {
   bucketId?: string;
   displayName?: string;
   window?: string;
-  remainingFraction: number;
+  remainingFraction?: number;
   resetTime?: string;
   description?: string;
+  disabled?: true;
 };
 type UsageGroup = { displayName?: string; description?: string; buckets: UsageBucket[] };
 type AccountUsage = { groups: UsageGroup[] };
+type RawUsageBucket = {
+  bucketId?: string;
+  displayName?: string;
+  window?: string;
+  remainingFraction: Json | undefined;
+  resetTime?: string;
+  description?: string;
+  disabled: boolean;
+};
+type RawUsageGroup = { displayName?: string; description?: string; buckets: RawUsageBucket[] };
+type RawAccountUsage = { groups: RawUsageGroup[] };
 
 const agentDefinition = `---
 name: wandermuse
@@ -1106,26 +1118,30 @@ function errorText(value: Json | undefined) {
   return isRecord(value) ? nonEmpty(value.message) : undefined;
 }
 
-function usageBucket(bucket: Json): UsageBucket | undefined {
-  if (!isRecord(bucket)) throw new HttpError(502, 'agy usage printed a bucket that is not an object');
-  if (bucket.disabled === true) return undefined;
-  const bucketId = nonEmpty(bucket.id ?? field(bucket, 'bucketId'));
-  const remainingFraction = field(bucket, 'remainingFraction');
+function remainingFractionOf(bucket: RawUsageBucket) {
+  const { remainingFraction } = bucket;
   if (typeof remainingFraction !== 'number' || !Number.isFinite(remainingFraction)) {
-    throw new HttpError(502, `agy usage bucket ${bucketId ?? ''} has no numeric remaining_fraction`);
+    throw new HttpError(502, `agy usage bucket ${bucket.bucketId ?? ''} has no numeric remaining_fraction`);
   }
-  const resetTime = nonEmpty(field(bucket, 'resetTime'));
-  return {
-    bucketId,
-    displayName: nonEmpty(bucket.name ?? field(bucket, 'displayName')),
-    window: nonEmpty(bucket.window),
-    remainingFraction,
-    resetTime: resetTime !== undefined && Date.parse(resetTime) > 0 ? resetTime : undefined,
-    description: nonEmpty(bucket.description),
-  };
+  return remainingFraction;
 }
 
-function parseUsage(stdout: string): AccountUsage {
+function rawUsageBucket(bucket: Json): RawUsageBucket {
+  if (!isRecord(bucket)) throw new HttpError(502, 'agy usage printed a bucket that is not an object');
+  const raw = {
+    bucketId: nonEmpty(bucket.id ?? field(bucket, 'bucketId')),
+    displayName: nonEmpty(bucket.name ?? field(bucket, 'displayName')),
+    window: nonEmpty(bucket.window),
+    remainingFraction: field(bucket, 'remainingFraction'),
+    resetTime: nonEmpty(field(bucket, 'resetTime')),
+    description: nonEmpty(bucket.description),
+    disabled: bucket.disabled === true,
+  };
+  if (!raw.disabled) remainingFractionOf(raw);
+  return raw;
+}
+
+function parseUsage(stdout: string): RawAccountUsage {
   let parsed: Json;
   try {
     parsed = JSON.parse(stdout);
@@ -1140,23 +1156,47 @@ function parseUsage(stdout: string): AccountUsage {
   }
   const data = isRecord(command.data) ? command.data : {};
   if (!Array.isArray(data.groups)) throw new HttpError(502, 'agy usage --json printed no command.data.groups');
+  return {
+    groups: data.groups.map((group) => {
+      if (!isRecord(group)) throw new HttpError(502, 'agy usage printed a group that is not an object');
+      return {
+        displayName: nonEmpty(group.name ?? field(group, 'displayName')),
+        description: nonEmpty(group.description),
+        buckets: (Array.isArray(group.buckets) ? group.buckets : []).map(rawUsageBucket),
+      };
+    }),
+  };
+}
+
+function projectBucket(bucket: RawUsageBucket): UsageBucket {
+  const { resetTime } = bucket;
+  const remainingFraction = bucket.disabled
+    ? typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)
+      ? bucket.remainingFraction
+      : undefined
+    : remainingFractionOf(bucket);
+  return {
+    bucketId: bucket.bucketId,
+    displayName: bucket.displayName,
+    window: bucket.window,
+    remainingFraction,
+    resetTime: resetTime !== undefined && Date.parse(resetTime) > 0 ? resetTime : undefined,
+    description: bucket.description,
+    disabled: bucket.disabled ? true : undefined,
+  };
+}
+
+function projectUsage(raw: RawAccountUsage, includeDisabled: boolean): AccountUsage {
   const groups: UsageGroup[] = [];
-  for (const group of data.groups) {
-    if (!isRecord(group)) throw new HttpError(502, 'agy usage printed a group that is not an object');
-    const buckets = (Array.isArray(group.buckets) ? group.buckets : [])
-      .map(usageBucket)
-      .filter((bucket) => bucket !== undefined);
+  for (const group of raw.groups) {
+    const buckets = group.buckets.filter((bucket) => includeDisabled || !bucket.disabled).map(projectBucket);
     if (buckets.length === 0) continue;
-    groups.push({
-      displayName: nonEmpty(group.name ?? field(group, 'displayName')),
-      description: nonEmpty(group.description),
-      buckets,
-    });
+    groups.push({ displayName: group.displayName, description: group.description, buckets });
   }
   return { groups };
 }
 
-function readUsage(worker: Worker, activeChildren: Set<ChildProcess>): Promise<AccountUsage> {
+function readUsage(worker: Worker, activeChildren: Set<ChildProcess>): Promise<RawAccountUsage> {
   return new Promise((resolve, reject) => {
     const child = spawn(worker.bin, ['usage', '--json'], {
       cwd: worker.workspace,
@@ -1210,8 +1250,8 @@ const allowsImageTool = (params: JsonObject) => {
 export async function startPool(config: PoolConfig, now: () => number = Date.now) {
   const workers = new Map<string, Worker>();
   const imageWorkers = new Map<string, Worker>();
-  const usageCache = new Map<string, { usage: AccountUsage; expires: number }>();
-  const usageReads = new Map<string, Promise<AccountUsage>>();
+  const usageCache = new Map<string, { usage: RawAccountUsage; expires: number }>();
+  const usageReads = new Map<string, Promise<RawAccountUsage>>();
   const usageChildren = new Set<ChildProcess>();
   for (const [email, profile] of config.accounts) {
     const home = join(config.profilesDir, profile);
@@ -1262,7 +1302,8 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
       const account = accountOf(request);
       const worker = workers.get(account);
       if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
-      send(response, 200, await usage(account, worker));
+      const includeDisabled = ['1', 'true'].includes(url.searchParams.get('includeDisabled') ?? '');
+      send(response, 200, projectUsage(await usage(account, worker), includeDisabled));
       return;
     }
     const action = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/u.exec(url.pathname);
