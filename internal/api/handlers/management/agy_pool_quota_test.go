@@ -68,6 +68,7 @@ func newAgyPoolQuotaRouter(t *testing.T, baseURL string) (*gin.Engine, map[strin
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&refreshRecordExecutor{provider: agyPoolProvider})
 	credentials := []*coreauth.Auth{
 		{ID: "agy-elitman", Provider: "agy-pool", Metadata: map[string]any{"email": "elitman@example.com"}},
 		{ID: "agy-helium", Provider: "agy-pool", Metadata: map[string]any{"email": "helium@example.com"}},
@@ -99,6 +100,7 @@ func newAgyPoolQuotaRouter(t *testing.T, baseURL string) (*gin.Engine, map[strin
 		c.Next()
 	})
 	v8.GET("/credentials", h.ListAuthFiles)
+	v8.POST("/credentials/refresh", h.RefreshAuthFiles)
 	v8.GET("/plugins/:id/quota", h.GetPluginQuota)
 	v8.POST("/plugins/:id/quota", h.FetchPluginQuota)
 	router.GET("/v0/management/auth-files", h.ListAuthFiles)
@@ -244,6 +246,31 @@ func TestAgyPoolQuotaRejectsCredentialsFromOtherProviders(t *testing.T) {
 	}
 	if seen := stub.seen(); len(seen) != 0 {
 		t.Fatalf("sidecar was called for a codex credential: %v", seen)
+	}
+	overrideRec := serveAgyPoolQuota(router, http.MethodPost, "/v0/management/quota/fetch", `{"auth_index":"`+indexes["agy-elitman"]+`","provider":"codex"}`)
+	if overrideRec.Code != http.StatusNotImplemented {
+		t.Fatalf("provider override = %d %s, want 501", overrideRec.Code, overrideRec.Body.String())
+	}
+	if seen := stub.seen(); len(seen) != 0 {
+		t.Fatalf("sidecar was called when provider override selected codex: %v", seen)
+	}
+}
+
+func TestAgyPoolRefreshV8PreservesQuotaCapability(t *testing.T) {
+	_, baseURL := newAgyPoolSidecarStub(t)
+	router, indexes := newAgyPoolQuotaRouter(t, baseURL)
+	rec := serveAgyPoolQuota(router, http.MethodPost, "/v8/management/credentials/refresh", `{"name":"agy-elitman","auth_index":"`+indexes["agy-elitman"]+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh = %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Auth map[string]any `json:"auth"`
+	}
+	if errJSON := json.Unmarshal(rec.Body.Bytes(), &payload); errJSON != nil {
+		t.Fatalf("unmarshal refresh: %v", errJSON)
+	}
+	if payload.Auth["supports_quota"] != true || payload.Auth["quota_provider"] != "agy-pool" || payload.Auth["quota_plugin_id"] != "agy-pool" {
+		t.Fatalf("refreshed auth missing quota fields: %+v", payload.Auth)
 	}
 }
 

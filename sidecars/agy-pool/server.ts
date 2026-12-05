@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -1156,13 +1156,14 @@ function parseUsage(stdout: string): AccountUsage {
   return { groups };
 }
 
-function readUsage(worker: Worker): Promise<AccountUsage> {
+function readUsage(worker: Worker, activeChildren: Set<ChildProcess>): Promise<AccountUsage> {
   return new Promise((resolve, reject) => {
     const child = spawn(worker.bin, ['usage', '--json'], {
       cwd: worker.workspace,
       env: childEnvironment(worker.home),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    activeChildren.add(child);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -1173,8 +1174,12 @@ function readUsage(worker: Worker): Promise<AccountUsage> {
     child.stderr.on('data', (chunk: string) => {
       stderr += chunk;
     });
-    child.on('error', (error) => reject(new HttpError(502, `agy usage for ${worker.email} failed: ${error.message}`)));
+    child.on('error', (error) => {
+      activeChildren.delete(child);
+      reject(new HttpError(502, `agy usage for ${worker.email} failed: ${error.message}`));
+    });
     child.on('close', (code, signal) => {
+      activeChildren.delete(child);
       if (code !== 0) {
         const output = stderr.trim() || stdout.trim();
         reject(new HttpError(502, `agy usage for ${worker.email} exited with ${signal ?? code}: ${output}`));
@@ -1207,6 +1212,7 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
   const imageWorkers = new Map<string, Worker>();
   const usageCache = new Map<string, { usage: AccountUsage; expires: number }>();
   const usageReads = new Map<string, Promise<AccountUsage>>();
+  const usageChildren = new Set<ChildProcess>();
   for (const [email, profile] of config.accounts) {
     const home = join(config.profilesDir, profile);
     const agents = join(home, '.gemini', 'config', 'agents');
@@ -1228,7 +1234,7 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     if (cached !== undefined && now() < cached.expires) return Promise.resolve(cached.usage);
     let pending = usageReads.get(account);
     if (pending === undefined) {
-      pending = readUsage(worker)
+      pending = readUsage(worker, usageChildren)
         .then((read) => {
           usageCache.set(account, { usage: read, expires: now() + usageTtl });
           return read;
@@ -1283,6 +1289,8 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     imageWorkers,
     async close() {
       for (const worker of [...workers.values(), ...imageWorkers.values()]) worker.stop();
+      for (const child of usageChildren) child.kill();
+      usageChildren.clear();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     },

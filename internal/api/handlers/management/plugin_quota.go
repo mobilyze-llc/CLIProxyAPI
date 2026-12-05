@@ -81,13 +81,14 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	h.mu.Unlock()
 
 	pluginID := strings.TrimSpace(body.PluginID)
-	if strings.EqualFold(pluginID, agyPoolProvider) || (pluginID == "" && isAgyPoolAuth(auth)) {
-		h.fetchAgyPoolQuota(c, auth)
-		return
-	}
 	provider := strings.TrimSpace(body.Provider)
 	if provider == "" {
 		provider = auth.Provider
+	}
+	if strings.EqualFold(pluginID, agyPoolProvider) ||
+		(pluginID == "" && isAgyPoolAuth(auth) && strings.EqualFold(provider, agyPoolProvider) && h.agyPoolBaseURL() != "") {
+		h.fetchAgyPoolQuota(c, auth)
+		return
 	}
 
 	if host != nil {

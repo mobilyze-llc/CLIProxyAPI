@@ -19,6 +19,12 @@ import (
 
 const agyPoolProvider = "agy-pool"
 
+var agyPoolHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+	},
+}
+
 func (h *Handler) agyPoolBaseURL() string {
 	h.mu.Lock()
 	var baseURL string
@@ -79,7 +85,7 @@ func readAgyPoolUsage(ctx context.Context, baseURL, email string) ([]pluginapi.Q
 		return nil, fmt.Errorf("build agy-pool usage request: %w", errReq)
 	}
 	req.Header.Set("X-Agy-Account", email)
-	resp, errDo := (&http.Client{Transport: directAPICallTransport()}).Do(req)
+	resp, errDo := agyPoolHTTPClient.Do(req)
 	if errDo != nil {
 		return nil, fmt.Errorf("agy-pool usage request failed: %w", errDo)
 	}

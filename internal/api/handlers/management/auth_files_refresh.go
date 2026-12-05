@@ -78,6 +78,7 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 		if host != nil {
 			quota.pluginIDs = host.QuotaProviderPluginIDs(ctx)
 		}
+		quota.pluginIDs = h.withAgyPoolQuota(quota.pluginIDs)
 		c.JSON(http.StatusOK, gin.H{
 			"ok":   true,
 			"auth": h.buildAuthFileEntry(refreshed, quota),
