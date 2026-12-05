@@ -19,12 +19,19 @@ const png = Buffer.from(
 );
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
 
+const quotaFailure = {
+  '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+  violations: [
+    {
+      quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+      quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
+    },
+  ],
+};
+
 const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-const chunk = (sessionId, text) =>
-  write({
-    method: 'session/update',
-    params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
-  });
+const update = (sessionId, value) => write({ method: 'session/update', params: { sessionId, update: value } });
+const chunk = (sessionId, text) => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
 
 function permission(sessionId, name, toolCall = { title: name, name }) {
   const id = `${sessionId}:${name}`;
@@ -66,6 +73,31 @@ const tool = (sessionId, status, text, extra = {}) =>
 async function imageTurn(id, sessionId, text) {
   const done = (stopReason = 'end_turn') => write({ id, result: { stopReason, usage } });
   const args = JSON.parse(text.slice(text.indexOf('{')));
+  if (text.includes('NOTEQUOTA')) {
+    update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+    chunk(
+      sessionId,
+      '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 56h53m44s.\n',
+    );
+    return done();
+  }
+  if (text.includes('UPDATEQUOTA')) {
+    update(sessionId, {
+      sessionUpdate: 'error',
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '9s' }],
+      },
+    });
+    return done();
+  }
+  if (text.includes('NOTESONLY')) {
+    update(sessionId, { sessionUpdate: 'session_info_update', title: 'Quota exhausted lighthouse' });
+    update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } });
+    chunk(sessionId, '  I could not make the image.  ');
+    return done();
+  }
   if (text.includes('PERMIT')) await permission(sessionId, 'run_command');
   if (text.includes('MISNAMED')) {
     await permission(sessionId, 'misnamed', { name: 'run_command', title: 'Call generate_image' });
@@ -97,15 +129,6 @@ async function imageTurn(id, sessionId, text) {
     tool(sessionId, 'failed', 'generate_image failed');
     return done('refusal');
   }
-  const quotaFailure = {
-    '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
-    violations: [
-      {
-        quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
-        quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
-      },
-    ],
-  };
   if (text.includes('RAWQUOTA')) {
     tool(sessionId, 'failed', 'generate_image failed', {
       rawOutput: {
