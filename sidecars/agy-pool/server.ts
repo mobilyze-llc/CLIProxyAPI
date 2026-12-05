@@ -20,6 +20,16 @@ type Turn = { model: string; blocks: Block[]; json: boolean; schema?: Json; stop
 type Usage = { inputTokens: number; outputTokens: number; thoughtTokens: number; totalTokens: number };
 type PromptResult = { stopReason: string; usage: Usage };
 type ImageTurn = { prompt: string; aspectRatio: string; images: { mimeType: string; data: string }[] };
+type UsageBucket = {
+  bucketId?: string;
+  displayName?: string;
+  window?: string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+};
+type UsageGroup = { displayName?: string; description?: string; buckets: UsageBucket[] };
+type AccountUsage = { groups: UsageGroup[] };
 
 const agentDefinition = `---
 name: wandermuse
@@ -154,6 +164,15 @@ export function retryHint(text: string): RetryHint | undefined {
 
 export const restartDelay = (startupFailures: number) => Math.min(1000 * 2 ** startupFailures, 30_000);
 
+const usageTtl = 30_000;
+
+const childEnvironment = (home: string) => ({
+  HOME: home,
+  PATH: process.env.PATH,
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+  AGY_ACP_FORCE_FILE_STORAGE: '1',
+});
+
 function httpError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
   if (error instanceof AcpError) {
@@ -213,12 +232,7 @@ class Worker {
       ],
       {
         cwd: this.workspace,
-        env: {
-          HOME: this.home,
-          PATH: process.env.PATH,
-          AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
-          AGY_ACP_FORCE_FILE_STORAGE: '1',
-        },
+        env: childEnvironment(this.home),
         stdio: ['pipe', 'pipe', 'pipe'],
       },
     );
@@ -765,7 +779,7 @@ const statusNames: Record<number, string> = {
   503: 'UNAVAILABLE',
 };
 
-function send(response: ServerResponse, status: number, body: JsonObject, headers: Record<string, string> = {}) {
+function send(response: ServerResponse, status: number, body: object, headers: Record<string, string> = {}) {
   response.writeHead(status, { 'content-type': 'application/json', ...headers });
   response.end(JSON.stringify(body));
 }
@@ -1085,15 +1099,114 @@ async function generateImage(
   response.end(sse(body));
 }
 
+const nonEmpty = (value: Json | undefined) => (typeof value === 'string' && value !== '' ? value : undefined);
+
+function errorText(value: Json | undefined) {
+  if (typeof value === 'string') return value;
+  return isRecord(value) ? nonEmpty(value.message) : undefined;
+}
+
+function usageBucket(bucket: Json): UsageBucket | undefined {
+  if (!isRecord(bucket)) throw new HttpError(502, 'agy usage printed a bucket that is not an object');
+  if (bucket.disabled === true) return undefined;
+  const bucketId = nonEmpty(bucket.id ?? field(bucket, 'bucketId'));
+  const remainingFraction = field(bucket, 'remainingFraction');
+  if (typeof remainingFraction !== 'number' || !Number.isFinite(remainingFraction)) {
+    throw new HttpError(502, `agy usage bucket ${bucketId ?? ''} has no numeric remaining_fraction`);
+  }
+  const resetTime = nonEmpty(field(bucket, 'resetTime'));
+  return {
+    bucketId,
+    displayName: nonEmpty(bucket.name ?? field(bucket, 'displayName')),
+    window: nonEmpty(bucket.window),
+    remainingFraction,
+    resetTime: resetTime !== undefined && Date.parse(resetTime) > 0 ? resetTime : undefined,
+    description: nonEmpty(bucket.description),
+  };
+}
+
+function parseUsage(stdout: string): AccountUsage {
+  let parsed: Json;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new HttpError(502, `agy usage --json printed no JSON: ${stdout.trim()}`);
+  }
+  const root = isRecord(parsed) ? parsed : {};
+  const command = isRecord(root.command) ? root.command : {};
+  if (root.status === 'ERROR' || command.status === 'ERROR') {
+    const message = errorText(command.error) ?? errorText(root.error) ?? 'no error message';
+    throw new HttpError(502, `agy usage failed: ${message}`);
+  }
+  const data = isRecord(command.data) ? command.data : {};
+  if (!Array.isArray(data.groups)) throw new HttpError(502, 'agy usage --json printed no command.data.groups');
+  const groups: UsageGroup[] = [];
+  for (const group of data.groups) {
+    if (!isRecord(group)) throw new HttpError(502, 'agy usage printed a group that is not an object');
+    const buckets = (Array.isArray(group.buckets) ? group.buckets : [])
+      .map(usageBucket)
+      .filter((bucket) => bucket !== undefined);
+    if (buckets.length === 0) continue;
+    groups.push({
+      displayName: nonEmpty(group.name ?? field(group, 'displayName')),
+      description: nonEmpty(group.description),
+      buckets,
+    });
+  }
+  return { groups };
+}
+
+function readUsage(worker: Worker): Promise<AccountUsage> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(worker.bin, ['usage', '--json'], {
+      cwd: worker.workspace,
+      env: childEnvironment(worker.home),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (error) => reject(new HttpError(502, `agy usage for ${worker.email} failed: ${error.message}`)));
+    child.on('close', (code, signal) => {
+      if (code !== 0) {
+        const output = stderr.trim() || stdout.trim();
+        reject(new HttpError(502, `agy usage for ${worker.email} exited with ${signal ?? code}: ${output}`));
+        return;
+      }
+      try {
+        resolve(parseUsage(stdout));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+function accountOf(request: IncomingMessage) {
+  const header = request.headers['x-agy-account'];
+  const account = typeof header === 'string' ? header.trim().toLowerCase() : '';
+  if (account === '') throw new HttpError(400, 'X-Agy-Account is required');
+  return account;
+}
+
 const allowsImageTool = (params: JsonObject) => {
   const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
   if (typeof toolCall.name === 'string') return toolCall.name === 'generate_image';
   return toolCall.name === undefined && typeof toolCall.title === 'string' && /\bgenerate_image\b/u.test(toolCall.title);
 };
 
-export async function startPool(config: PoolConfig) {
+export async function startPool(config: PoolConfig, now: () => number = Date.now) {
   const workers = new Map<string, Worker>();
   const imageWorkers = new Map<string, Worker>();
+  const usageCache = new Map<string, { usage: AccountUsage; expires: number }>();
+  const usageReads = new Map<string, Promise<AccountUsage>>();
   for (const [email, profile] of config.accounts) {
     const home = join(config.profilesDir, profile);
     const agents = join(home, '.gemini', 'config', 'agents');
@@ -1110,6 +1223,22 @@ export async function startPool(config: PoolConfig) {
     imageWorkers.set(email.toLowerCase(), imageWorker);
   }
 
+  const usage = (account: string, worker: Worker) => {
+    const cached = usageCache.get(account);
+    if (cached !== undefined && now() < cached.expires) return Promise.resolve(cached.usage);
+    let pending = usageReads.get(account);
+    if (pending === undefined) {
+      pending = readUsage(worker)
+        .then((read) => {
+          usageCache.set(account, { usage: read, expires: now() + usageTtl });
+          return read;
+        })
+        .finally(() => usageReads.delete(account));
+      usageReads.set(account, pending);
+    }
+    return pending;
+  };
+
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? '/', 'http://agy-pool');
     if (request.method === 'GET' && url.pathname === '/health') {
@@ -1123,13 +1252,18 @@ export async function startPool(config: PoolConfig) {
       send(response, accounts.some((account) => account.ready) ? 200 : 503, { accounts });
       return;
     }
+    if (request.method === 'GET' && url.pathname === '/usage') {
+      const account = accountOf(request);
+      const worker = workers.get(account);
+      if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
+      send(response, 200, await usage(account, worker));
+      return;
+    }
     const action = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/u.exec(url.pathname);
     if (request.method !== 'POST' || action === null) {
       throw new HttpError(404, `${request.method} ${url.pathname} is not served`);
     }
-    const header = request.headers['x-agy-account'];
-    const account = typeof header === 'string' ? header.trim().toLowerCase() : '';
-    if (account === '') throw new HttpError(400, 'X-Agy-Account is required');
+    const account = accountOf(request);
     const model = decodeURIComponent(action[1] ?? '');
     const worker = (imageModelIds.includes(model) ? imageWorkers : workers).get(account);
     if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);

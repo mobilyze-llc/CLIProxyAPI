@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { mkdtemp, readFile, readdir } from 'node:fs/promises';
-import { request } from 'node:http';
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { type IncomingMessage, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   StopFilter,
@@ -611,4 +612,209 @@ test('the image worker allows a title-only generate_image permission request', a
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
+});
+
+describe('GET /usage', () => {
+  const other = 'helium@example.com';
+  const bin = fileURLToPath(new URL('./fake-acp.mjs', import.meta.url));
+  let usageDir = '';
+  let clock = 0;
+  let usagePool: Awaited<ReturnType<typeof startPool>>;
+
+  before(async () => {
+    usageDir = await mkdtemp(join(tmpdir(), 'agy-pool-usage-'));
+    usagePool = await startPool(
+      { port: 0, bin, profilesDir: usageDir, accounts: new Map([[email, 'elitman'], [other, 'helium']]) },
+      () => clock,
+    );
+  });
+
+  after(() => usagePool.close());
+
+  const expireCache = () => {
+    clock += 30_000;
+  };
+
+  const envelope = (groups: object[]) => JSON.stringify({ status: 'SUCCESS', command: { data: { groups } } });
+
+  const fixture = (profile: string, value: { stdout?: string; stderr?: string; code?: number }) =>
+    writeFile(join(usageDir, profile, 'usage.json'), JSON.stringify(value));
+
+  const bucketGroups = (remainingFraction: number) => [
+    { name: 'Gemini', buckets: [{ id: 'daily', name: 'Daily', window: 'daily', remaining_fraction: remainingFraction }] },
+  ];
+
+  const usageLog = async (profile: string) => {
+    const text = await readFile(join(usageDir, profile, 'usage.log'), 'utf8').catch(() => '');
+    return text
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  };
+
+  const getUsage = (account: string | null = email, signal?: AbortSignal) =>
+    fetch(`http://127.0.0.1:${usagePool.port}/usage`, {
+      headers: account === null ? {} : { 'x-agy-account': account },
+      signal,
+    });
+
+  const usageRequestsArrive = (count: number) =>
+    new Promise<void>((resolve) => {
+      let seen = 0;
+      const onStart = (message: unknown) => {
+        if ((message as { request: IncomingMessage }).request.url !== '/usage') return;
+        seen += 1;
+        if (seen < count) return;
+        unsubscribe('http.server.request.start', onStart);
+        setImmediate(resolve);
+      };
+      subscribe('http.server.request.start', onStart);
+    });
+
+  test('runs agy usage --json in each account HOME with file token storage', async () => {
+    expireCache();
+    await fixture('elitman', { stdout: envelope(bucketGroups(0.25)) });
+    await fixture('helium', { stdout: envelope(bucketGroups(0.75)) });
+    const mine = await getUsage(' ELITMAN@example.com ');
+    const theirs = await getUsage(other);
+    assert.equal(mine.status, 200);
+    assert.equal(theirs.status, 200);
+    assert.equal((await mine.json()).groups[0].buckets[0].remainingFraction, 0.25);
+    assert.equal((await theirs.json()).groups[0].buckets[0].remainingFraction, 0.75);
+    for (const profile of ['elitman', 'helium']) {
+      const home = join(usageDir, profile);
+      assert.deepEqual((await usageLog(profile)).at(-1), {
+        args: ['usage', '--json'],
+        cwd: await realpath(join(home, 'workspace')),
+        home,
+        tokenStorage: '1',
+        acpStorage: '1',
+      });
+    }
+  });
+
+  test('rejects a missing X-Agy-Account with 400 and an unknown account with 503', async () => {
+    assert.equal((await getUsage(null)).status, 400);
+    const unknown = await getUsage('nobody@example.com');
+    assert.equal(unknown.status, 503);
+    assert.match((await unknown.json()).error.message, /no account nobody@example\.com/u);
+  });
+
+  test('keeps zero remaining fractions, drops disabled buckets and omits epoch reset times', async () => {
+    expireCache();
+    await fixture('elitman', {
+      stdout: envelope([
+        {
+          name: 'Gemini',
+          description: 'Gemini models',
+          buckets: [
+            {
+              id: 'daily',
+              name: 'Daily',
+              window: 'daily',
+              remaining_fraction: 0,
+              reset_time: '2026-12-05T00:00:00Z',
+              description: 'Requests',
+            },
+            { id: 'weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.5, reset_time: '1970-01-01T00:00:00Z' },
+            { id: 'off', name: 'Off', remaining_fraction: 1, disabled: true },
+          ],
+        },
+        { name: 'Retired', buckets: [{ id: 'retired', remaining_fraction: 1, disabled: true }] },
+      ]),
+    });
+    const response = await getUsage();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      groups: [
+        {
+          displayName: 'Gemini',
+          description: 'Gemini models',
+          buckets: [
+            {
+              bucketId: 'daily',
+              displayName: 'Daily',
+              window: 'daily',
+              remainingFraction: 0,
+              resetTime: '2026-12-05T00:00:00Z',
+              description: 'Requests',
+            },
+            { bucketId: 'weekly', displayName: 'Weekly', window: 'weekly', remainingFraction: 0.5 },
+          ],
+        },
+      ],
+    });
+  });
+
+  test('returns an empty group list when every bucket is disabled', async () => {
+    expireCache();
+    await fixture('elitman', {
+      stdout: envelope([{ name: 'Retired', buckets: [{ id: 'retired', remaining_fraction: 1, disabled: true }] }]),
+    });
+    const response = await getUsage();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { groups: [] });
+  });
+
+  test('returns 502 for a failing or malformed read and reads again on the next request', async () => {
+    expireCache();
+    const failures: [{ stdout?: string; stderr?: string; code?: number }, RegExp][] = [
+      [{ code: 1, stderr: 'Error: Please sign in to view account usage.\n' }, /exited with 1: Error: Please sign in/u],
+      [{ stdout: 'not json' }, /printed no JSON: not json/u],
+      [
+        { stdout: JSON.stringify({ status: 'ERROR', command: { error: { message: 'backend down' } } }) },
+        /agy usage failed: backend down/u,
+      ],
+      [{ stdout: JSON.stringify({ command: {} }) }, /no command\.data\.groups/u],
+      [{ stdout: envelope([{ name: 'Gemini', buckets: [{ id: 'daily' }] }]) }, /daily has no numeric remaining_fraction/u],
+    ];
+    const before = (await usageLog('elitman')).length;
+    for (const [value, message] of failures) {
+      await fixture('elitman', value);
+      const response = await getUsage();
+      assert.equal(response.status, 502);
+      assert.match((await response.json()).error.message, message);
+    }
+    await fixture('elitman', { stdout: envelope(bucketGroups(0.4)) });
+    const response = await getUsage();
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).groups[0].buckets[0].remainingFraction, 0.4);
+    assert.equal((await usageLog('elitman')).length, before + failures.length + 1);
+  });
+
+  test('shares one in-flight read across callers and survives a caller disconnecting', async () => {
+    expireCache();
+    await fixture('elitman', { stdout: envelope(bucketGroups(0.6)) });
+    const hold = join(usageDir, 'elitman', 'usage.hold');
+    await writeFile(hold, '');
+    const before = (await usageLog('elitman')).length;
+    const arrived = usageRequestsArrive(3);
+    const abort = new AbortController();
+    const leaving = getUsage(email, abort.signal);
+    const staying = [getUsage(), getUsage()];
+    await arrived;
+    abort.abort();
+    await assert.rejects(leaving);
+    await rm(hold);
+    for (const response of await Promise.all(staying)) {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).groups[0].buckets[0].remainingFraction, 0.6);
+    }
+    assert.equal((await usageLog('elitman')).length, before + 1);
+  });
+
+  test('caches a successful read for 30 seconds from completion', async () => {
+    expireCache();
+    const before = (await usageLog('elitman')).length;
+    await fixture('elitman', { stdout: envelope(bucketGroups(0.1)) });
+    const remaining = async () => (await (await getUsage()).json()).groups[0].buckets[0].remainingFraction;
+    assert.equal(await remaining(), 0.1);
+    await fixture('elitman', { stdout: envelope(bucketGroups(0.9)) });
+    clock += 29_999;
+    assert.equal(await remaining(), 0.1);
+    assert.equal((await usageLog('elitman')).length, before + 1);
+    clock += 1;
+    assert.equal(await remaining(), 0.9);
+    assert.equal((await usageLog('elitman')).length, before + 2);
+  });
 });

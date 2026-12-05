@@ -1059,8 +1059,9 @@ func TestQuotaPayloadJSON(t *testing.T) {
 		"groups": [
 			{
 				"displayName": "Daily Quota",
+				"description": "Daily models",
 				"buckets": [
-					{"window":"daily","remainingFraction":0.8,"resetTime":"2026-09-13T00:00:00Z","description":"80% left"}
+					{"bucketId":"daily-requests","displayName":"Requests","window":"daily","remainingFraction":0.8,"resetTime":"2026-09-13T00:00:00Z","description":"80% left"}
 				]
 			}
 		]
@@ -1079,10 +1080,10 @@ func TestQuotaPayloadJSON(t *testing.T) {
 	if respCamel.ServerTimeOffsetMs != 100 {
 		t.Fatalf("unexpected server time offset: %d", respCamel.ServerTimeOffsetMs)
 	}
-	if len(respCamel.Groups) != 1 || respCamel.Groups[0].DisplayName != "Daily Quota" {
+	if len(respCamel.Groups) != 1 || respCamel.Groups[0].DisplayName != "Daily Quota" || respCamel.Groups[0].Description != "Daily models" {
 		t.Fatalf("unexpected camel groups: %+v", respCamel.Groups)
 	}
-	if len(respCamel.Groups[0].Buckets) != 1 || respCamel.Groups[0].Buckets[0].RemainingFraction != 0.8 || respCamel.Groups[0].Buckets[0].ResetTime != "2026-09-13T00:00:00Z" {
+	if len(respCamel.Groups[0].Buckets) != 1 || respCamel.Groups[0].Buckets[0].RemainingFraction != 0.8 || respCamel.Groups[0].Buckets[0].ResetTime != "2026-09-13T00:00:00Z" || respCamel.Groups[0].Buckets[0].BucketID != "daily-requests" || respCamel.Groups[0].Buckets[0].DisplayName != "Requests" {
 		t.Fatalf("unexpected camel bucket: %+v", respCamel.Groups[0].Buckets)
 	}
 
@@ -1093,8 +1094,9 @@ func TestQuotaPayloadJSON(t *testing.T) {
 		"groups": [
 			{
 				"display_name": "Monthly Quota",
+				"description": "Monthly models",
 				"buckets": [
-					{"window":"monthly","remaining_fraction":0.5,"reset_time":"2026-10-01T00:00:00Z","description":"50% left"}
+					{"bucket_id":"monthly-requests","display_name":"Requests","window":"monthly","remaining_fraction":0.5,"reset_time":"2026-10-01T00:00:00Z","description":"50% left"}
 				]
 			}
 		]
@@ -1110,10 +1112,10 @@ func TestQuotaPayloadJSON(t *testing.T) {
 	if respSnake.ServerTimeOffsetMs != 200 {
 		t.Fatalf("unexpected server time offset: %d", respSnake.ServerTimeOffsetMs)
 	}
-	if len(respSnake.Groups) != 1 || respSnake.Groups[0].DisplayName != "Monthly Quota" {
+	if len(respSnake.Groups) != 1 || respSnake.Groups[0].DisplayName != "Monthly Quota" || respSnake.Groups[0].Description != "Monthly models" {
 		t.Fatalf("unexpected snake groups: %+v", respSnake.Groups)
 	}
-	if len(respSnake.Groups[0].Buckets) != 1 || respSnake.Groups[0].Buckets[0].RemainingFraction != 0.5 || respSnake.Groups[0].Buckets[0].ResetTime != "2026-10-01T00:00:00Z" {
+	if len(respSnake.Groups[0].Buckets) != 1 || respSnake.Groups[0].Buckets[0].RemainingFraction != 0.5 || respSnake.Groups[0].Buckets[0].ResetTime != "2026-10-01T00:00:00Z" || respSnake.Groups[0].Buckets[0].BucketID != "monthly-requests" || respSnake.Groups[0].Buckets[0].DisplayName != "Requests" {
 		t.Fatalf("unexpected snake bucket: %+v", respSnake.Groups[0].Buckets)
 	}
 }

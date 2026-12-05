@@ -2060,6 +2060,7 @@ func (s *QuotaSubscription) UnmarshalJSON(data []byte) error {
 // QuotaGroup describes a group of quota buckets in normalized quota.
 type QuotaGroup struct {
 	DisplayName string        `json:"displayName,omitempty"`
+	Description string        `json:"description,omitempty"`
 	Buckets     []QuotaBucket `json:"buckets,omitempty"`
 }
 
@@ -2083,6 +2084,8 @@ func (g *QuotaGroup) UnmarshalJSON(data []byte) error {
 
 // QuotaBucket describes a single quota window or limit bucket.
 type QuotaBucket struct {
+	BucketID          string  `json:"bucketId,omitempty"`
+	DisplayName       string  `json:"displayName,omitempty"`
 	Window            string  `json:"window,omitempty"`
 	RemainingFraction float64 `json:"remainingFraction"`
 	ResetTime         string  `json:"resetTime,omitempty"`
@@ -2097,6 +2100,8 @@ func (b *QuotaBucket) UnmarshalJSON(data []byte) error {
 		RemainingFraction    *float64 `json:"remainingFraction"`
 		AltRemainingFraction *float64 `json:"remaining_fraction"`
 		AltResetTime         string   `json:"reset_time"`
+		AltBucketID          string   `json:"bucket_id"`
+		AltDisplayName       string   `json:"display_name"`
 	}{
 		Alias: (*Alias)(b),
 	}
@@ -2110,6 +2115,12 @@ func (b *QuotaBucket) UnmarshalJSON(data []byte) error {
 	}
 	if b.ResetTime == "" && aux.AltResetTime != "" {
 		b.ResetTime = aux.AltResetTime
+	}
+	if b.BucketID == "" && aux.AltBucketID != "" {
+		b.BucketID = aux.AltBucketID
+	}
+	if b.DisplayName == "" && aux.AltDisplayName != "" {
+		b.DisplayName = aux.AltDisplayName
 	}
 	return nil
 }

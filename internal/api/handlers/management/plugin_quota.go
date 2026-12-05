@@ -81,6 +81,10 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	h.mu.Unlock()
 
 	pluginID := strings.TrimSpace(body.PluginID)
+	if strings.EqualFold(pluginID, agyPoolProvider) || (pluginID == "" && isAgyPoolAuth(auth)) {
+		h.fetchAgyPoolQuota(c, auth)
+		return
+	}
 	provider := strings.TrimSpace(body.Provider)
 	if provider == "" {
 		provider = auth.Provider
@@ -269,6 +273,10 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 	auth := h.authByIndex(authIndex)
 	if auth == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
+		return
+	}
+	if strings.EqualFold(pluginID, agyPoolProvider) {
+		h.fetchAgyPoolQuota(c, auth)
 		return
 	}
 
