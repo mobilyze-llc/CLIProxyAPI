@@ -54,6 +54,14 @@ func isAgyPoolAuth(auth *coreauth.Auth) bool {
 	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), agyPoolProvider)
 }
 
+func agyPoolEmail(auth *coreauth.Auth) string {
+	if auth == nil || auth.Metadata == nil {
+		return ""
+	}
+	email, _ := auth.Metadata["email"].(string)
+	return strings.TrimSpace(email)
+}
+
 func (h *Handler) fetchAgyPoolQuota(c *gin.Context, auth *coreauth.Auth) {
 	if !isAgyPoolAuth(auth) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "credential is not an agy-pool credential"})
@@ -64,8 +72,7 @@ func (h *Handler) fetchAgyPoolQuota(c *gin.Context, auth *coreauth.Auth) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agy-pool.base-url must be an http URL"})
 		return
 	}
-	email, _ := auth.Metadata["email"].(string)
-	email = strings.TrimSpace(email)
+	email := agyPoolEmail(auth)
 	if email == "" {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agy-pool auth has no email"})
 		return
@@ -79,8 +86,84 @@ func (h *Handler) fetchAgyPoolQuota(c *gin.Context, auth *coreauth.Auth) {
 	c.JSON(http.StatusOK, gin.H{"groups": groups})
 }
 
+func (h *Handler) applyAgyPoolCompatEntry(entry gin.H, auth *coreauth.Auth, quota authFileQuotaContext) {
+	if entry == nil || quota.v8 || !isAgyPoolAuth(auth) || h.agyPoolBaseURL() == "" {
+		return
+	}
+	entry["type"] = "antigravity"
+	entry["provider"] = "antigravity"
+	if projectID, _ := entry["project_id"].(string); strings.TrimSpace(projectID) == "" {
+		entry["project_id"] = agyPoolProvider
+	}
+}
+
+func isGoogleAPIsHost(parsedURL *url.URL) bool {
+	if parsedURL == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsedURL.Hostname(), "."))
+	return strings.HasSuffix(host, ".googleapis.com") && host != ".googleapis.com"
+}
+
+func (h *Handler) handleAgyPoolAPICall(c *gin.Context, auth *coreauth.Auth, method string, parsedURL *url.URL) bool {
+	if c.GetBool(ConfigV8ContextKey) || !isAgyPoolAuth(auth) || method != http.MethodPost || !isGoogleAPIsHost(parsedURL) {
+		return false
+	}
+	jsonHeader := http.Header{"Content-Type": {"application/json"}}
+	switch {
+	case strings.HasSuffix(parsedURL.Path, ":loadCodeAssist"):
+		c.JSON(http.StatusOK, apiCallResponse{StatusCode: http.StatusNotFound, Header: jsonHeader, Body: "{}"})
+		return true
+	case !strings.HasSuffix(parsedURL.Path, ":retrieveUserQuotaSummary"):
+		return false
+	}
+	baseURL := h.agyPoolBaseURL()
+	if baseURL == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agy-pool.base-url must be an http URL"})
+		return true
+	}
+	email := agyPoolEmail(auth)
+	if email == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agy-pool auth has no email"})
+		return true
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), defaultAPICallTimeout)
+	defer cancel()
+	body, errFetch := readAgyPoolUsageBytes(ctx, baseURL, email, true)
+	if errFetch == nil && (!ojson.ValidBytes(body) || !ojson.GetBytes(body, "groups").IsArray()) {
+		errFetch = fmt.Errorf("agy-pool usage response has no groups array")
+	}
+	if errFetch != nil {
+		log.WithError(errFetch).Warnf("failed to fetch agy-pool quota summary for credential %s", auth.Index)
+		errBody, _ := json.Marshal(gin.H{"error": errFetch.Error()})
+		c.JSON(http.StatusOK, apiCallResponse{StatusCode: http.StatusBadGateway, Header: jsonHeader, Body: string(errBody)})
+		return true
+	}
+	c.JSON(http.StatusOK, apiCallResponse{StatusCode: http.StatusOK, Header: jsonHeader, Body: string(body)})
+	return true
+}
+
 func readAgyPoolUsage(ctx context.Context, baseURL, email string) ([]pluginapi.QuotaGroup, error) {
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/usage", nil)
+	body, errFetch := readAgyPoolUsageBytes(ctx, baseURL, email, false)
+	if errFetch != nil {
+		return nil, errFetch
+	}
+	var usage pluginapi.QuotaFetchResponse
+	if errJSON := json.Unmarshal(body, &usage); errJSON != nil {
+		return nil, fmt.Errorf("decode agy-pool usage response: %w", errJSON)
+	}
+	if usage.Groups == nil {
+		return []pluginapi.QuotaGroup{}, nil
+	}
+	return usage.Groups, nil
+}
+
+func readAgyPoolUsageBytes(ctx context.Context, baseURL, email string, includeDisabled bool) ([]byte, error) {
+	target := baseURL + "/usage"
+	if includeDisabled {
+		target += "?includeDisabled=1"
+	}
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if errReq != nil {
 		return nil, fmt.Errorf("build agy-pool usage request: %w", errReq)
 	}
@@ -105,12 +188,5 @@ func readAgyPoolUsage(ctx context.Context, baseURL, email string) ([]pluginapi.Q
 		}
 		return nil, fmt.Errorf("agy-pool usage returned status %d: %s", resp.StatusCode, message)
 	}
-	var usage pluginapi.QuotaFetchResponse
-	if errJSON := json.Unmarshal(body, &usage); errJSON != nil {
-		return nil, fmt.Errorf("decode agy-pool usage response: %w", errJSON)
-	}
-	if usage.Groups == nil {
-		return []pluginapi.QuotaGroup{}, nil
-	}
-	return usage.Groups, nil
+	return body, nil
 }

@@ -51,6 +51,31 @@ Reserve rules require local credential selection. An active reserve combined wit
 is rejected at startup, SDK construction and reload; Home dispatch also fails closed if an
 invalid combination is installed directly through the low-level manager API.
 
+## agy-pool quota and AllowanceBar compatibility
+
+The `agy-pool` provider reads quota from the fork-owned sidecar `sidecars/agy-pool/server.ts`.
+The sidecar serves `GET /usage` for enabled buckets and
+`GET /usage?includeDisabled=1` for all buckets, from one 30-second cache per account.
+
+Fork logic lives in `internal/api/handlers/management/agy_pool_quota.go`. Upstream files carry
+only these hooks. Keep them when merging an upstream tag:
+
+| File | Hook | Applies to |
+| --- | --- | --- |
+| `auth_files.go` | `ListAuthFiles` adds the `agy-pool` quota plugin via `h.withAgyPoolQuota` | v0 and v8 |
+| `auth_files.go` | `buildAuthFileEntryLocked` calls `h.applyAgyPoolCompatEntry` before `return entry` | v0 |
+| `auth_files_refresh.go` | the v8 refresh calls `h.withAgyPoolQuota` | v8 |
+| `api_tools.go` | `APICall` calls `h.handleAgyPoolAPICall` after `h.authByIndex` | v0 |
+| `plugin_quota.go` | `FetchCredentialQuota` and `fetchQuotaForPlugin` route `agy-pool` to `h.fetchAgyPoolQuota` | v0 and v8 |
+
+On `/v0/management`, with `agy-pool.base-url` set, an `agy-pool` credential is listed as
+`type: antigravity` and `provider: antigravity`, with `project_id: agy-pool` when it has none.
+Its `api-call` requests are answered without calling Google: `:loadCodeAssist` returns an inner
+`404`, and `:retrieveUserQuotaSummary` returns the sidecar's `includeDisabled=1` body. This lets
+an unmodified AllowanceBar read pooled quota. `/v8/management/credentials`,
+`/v8/management/requests/api-call` and `/v8/management/plugins/agy-pool/quota` keep the
+`agy-pool` provider and plugin.
+
 ## Merge policy
 
 Mergify merges changes to main after the required checks pass. Changes to authentication, quota

@@ -652,8 +652,8 @@ describe('GET /usage', () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>);
   };
 
-  const getUsage = (account: string | null = email, signal?: AbortSignal) =>
-    fetch(`http://127.0.0.1:${usagePool.port}/usage`, {
+  const getUsage = (account: string | null = email, signal?: AbortSignal, path = '/usage') =>
+    fetch(`http://127.0.0.1:${usagePool.port}${path}`, {
       headers: account === null ? {} : { 'x-agy-account': account },
       signal,
     });
@@ -662,7 +662,7 @@ describe('GET /usage', () => {
     new Promise<void>((resolve) => {
       let seen = 0;
       const onStart = (message: unknown) => {
-        if ((message as { request: IncomingMessage }).request.url !== '/usage') return;
+        if (!(message as { request: IncomingMessage }).request.url?.startsWith('/usage')) return;
         seen += 1;
         if (seen < count) return;
         unsubscribe('http.server.request.start', onStart);
@@ -816,5 +816,103 @@ describe('GET /usage', () => {
     clock += 1;
     assert.equal(await remaining(), 0.9);
     assert.equal((await usageLog('elitman')).length, before + 2);
+  });
+
+  const allBuckets = '/usage?includeDisabled=1';
+
+  const mixedGroups = [
+    {
+      name: 'Gemini',
+      buckets: [
+        { id: 'daily', remaining_fraction: 0, reset_time: '1970-01-01T00:00:00Z' },
+        { id: 'off', remaining_fraction: 0.5, reset_time: '2026-12-05T00:00:00Z', disabled: true },
+        { id: 'truthy', remaining_fraction: 1, disabled: 'true' },
+      ],
+    },
+    { name: 'Retired', buckets: [{ id: 'retired', remaining_fraction: 0, disabled: true }] },
+  ];
+
+  const defaultView = {
+    groups: [
+      {
+        displayName: 'Gemini',
+        buckets: [
+          { bucketId: 'daily', remainingFraction: 0 },
+          { bucketId: 'truthy', remainingFraction: 1 },
+        ],
+      },
+    ],
+  };
+
+  const allBucketsView = {
+    groups: [
+      {
+        displayName: 'Gemini',
+        buckets: [
+          { bucketId: 'daily', remainingFraction: 0 },
+          { bucketId: 'off', remainingFraction: 0.5, resetTime: '2026-12-05T00:00:00Z', disabled: true },
+          { bucketId: 'truthy', remainingFraction: 1 },
+        ],
+      },
+      { displayName: 'Retired', buckets: [{ bucketId: 'retired', remainingFraction: 0, disabled: true }] },
+    ],
+  };
+
+  const readView = async (path: string) => {
+    const response = await getUsage(email, undefined, path);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  test('includeDisabled=1 keeps disabled buckets and both views share one cached read', async () => {
+    for (const order of [
+      ['/usage', allBuckets, '/usage?includeDisabled=true', '/usage'],
+      [allBuckets, '/usage', allBuckets],
+    ]) {
+      expireCache();
+      await fixture('elitman', { stdout: envelope(mixedGroups) });
+      const before = (await usageLog('elitman')).length;
+      for (const path of order) {
+        assert.deepEqual(await readView(path), path === '/usage' ? defaultView : allBucketsView);
+      }
+      assert.equal((await usageLog('elitman')).length, before + 1);
+    }
+  });
+
+  test('concurrent default and includeDisabled requests share one in-flight read', async () => {
+    expireCache();
+    await fixture('elitman', { stdout: envelope(mixedGroups) });
+    const hold = join(usageDir, 'elitman', 'usage.hold');
+    await writeFile(hold, '');
+    const before = (await usageLog('elitman')).length;
+    const arrived = usageRequestsArrive(2);
+    const views = Promise.all([readView('/usage'), readView(allBuckets)]);
+    await arrived;
+    await rm(hold);
+    assert.deepEqual(await views, [defaultView, allBucketsView]);
+    assert.equal((await usageLog('elitman')).length, before + 1);
+  });
+
+  test('a disabled bucket without remaining_fraction does not break either usage view', async () => {
+    expireCache();
+    await fixture('elitman', {
+      stdout: envelope([
+        { name: 'Gemini', buckets: [{ id: 'daily', remaining_fraction: 0.3 }, { id: 'off', disabled: true }] },
+      ]),
+    });
+    assert.deepEqual(await readView('/usage'), {
+      groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'daily', remainingFraction: 0.3 }] }],
+    });
+    assert.deepEqual(await readView(allBuckets), {
+      groups: [
+        {
+          displayName: 'Gemini',
+          buckets: [
+            { bucketId: 'daily', remainingFraction: 0.3 },
+            { bucketId: 'off', disabled: true },
+          ],
+        },
+      ],
+    });
   });
 });

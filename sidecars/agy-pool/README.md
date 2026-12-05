@@ -47,8 +47,10 @@ Add one auth file per account to the auth directory. A higher `priority` drains 
 - `GET /usage` with `X-Agy-Account` runs `agy usage --json` in that account's `HOME` and returns
   `{"groups": [{"displayName", "description", "buckets": [{"bucketId", "displayName", "window",
   "remainingFraction", "resetTime", "description"}]}]}`. Disabled buckets, groups with no enabled
-  bucket and `1970-01-01` reset times are left out. A successful read is cached per account for
-  30 seconds, and concurrent requests share one read. A failed or malformed read returns `502`.
+  bucket and `1970-01-01` reset times are left out. `GET /usage?includeDisabled=1` also returns
+  disabled buckets, each with `"disabled": true`. A successful read is cached per account for
+  30 seconds, and both views and concurrent requests share one read. A failed or malformed read
+  returns `502`, and so does a returned bucket with no numeric `remaining_fraction`.
 - The models are `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon`, and one ID per
   effort level. A base ID uses the request's `thinkingLevel`, or low, medium and high
   respectively when there is none.
