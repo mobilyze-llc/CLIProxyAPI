@@ -445,48 +445,36 @@ func assertSequence(t *testing.T, got []string, want ...string) {
 	}
 }
 
-func TestSoonestResetSelectorPick_RotatesWithinResetHour(t *testing.T) {
+func TestSoonestResetSelectorPick_DrainsSoonestWithinResetHour(t *testing.T) {
 	t.Parallel()
 
 	reset := time.Now().Add(2 * day)
 	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 4,
-		codexWeeklyAuth("c", 50, reset.Add(40*time.Minute)),
-		codexWeeklyAuth("a", 50, reset),
+		codexWeeklyAuth("a", 50, reset.Add(40*time.Minute)),
 		codexWeeklyAuth("b", 50, reset.Add(10*time.Minute)),
-	), "a", "b", "c", "a")
+		codexWeeklyAuth("c", 50, reset),
+	), "c", "c", "c", "c")
 }
 
-func TestSoonestResetSelectorPick_ResetGroupBoundary(t *testing.T) {
+func TestSoonestResetSelectorPick_EqualResetsKeepIDOrder(t *testing.T) {
 	t.Parallel()
 
 	reset := time.Now().Add(2 * day)
-	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 4,
+	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 3,
+		codexWeeklyAuth("b", 50, reset),
 		codexWeeklyAuth("a", 50, reset),
-		codexWeeklyAuth("b", 50, reset.Add(time.Hour)),
-		codexWeeklyAuth("c", 50, reset.Add(time.Hour+time.Second)),
-	), "a", "b", "a", "b")
+	), "a", "a", "a")
 }
 
-func TestSoonestResetSelectorPick_ResetGroupDoesNotChain(t *testing.T) {
+func TestSoonestResetSelectorPick_ExhaustedSoonestMovesToNext(t *testing.T) {
 	t.Parallel()
 
 	reset := time.Now().Add(2 * day)
-	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 4,
-		codexWeeklyAuth("a", 50, reset),
-		codexWeeklyAuth("b", 50, reset.Add(50*time.Minute)),
-		codexWeeklyAuth("c", 50, reset.Add(100*time.Minute)),
-	), "a", "b", "a", "b")
-}
-
-func TestSoonestResetSelectorPick_ResetGroupSkipsExhausted(t *testing.T) {
-	t.Parallel()
-
-	reset := time.Now().Add(2 * day)
-	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 4,
-		codexWeeklyAuth("a", 50, reset),
-		codexWeeklyAuth("b", 100, reset.Add(10*time.Minute)),
-		codexWeeklyAuth("c", 50, reset.Add(20*time.Minute)),
-	), "a", "c", "a", "c")
+	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 3,
+		codexWeeklyAuth("a", 50, reset.Add(40*time.Minute)),
+		codexWeeklyAuth("b", 50, reset.Add(10*time.Minute)),
+		codexWeeklyAuth("c", 100, reset),
+	), "b", "b", "b")
 }
 
 func TestSoonestResetSelectorPick_UnknownClaudeResetsKeepOrder(t *testing.T) {
@@ -499,33 +487,24 @@ func TestSoonestResetSelectorPick_UnknownClaudeResetsKeepOrder(t *testing.T) {
 	), "a", "a", "a")
 }
 
-func TestSoonestResetSelectorPick_ResetGroupHoldsWinnerProvider(t *testing.T) {
-	t.Parallel()
-
-	reset := time.Now().Add(2 * day)
-	assertSequence(t, pickSequence(t, &SoonestResetSelector{}, 4,
-		claudeAuthResettingAt("a", reset),
-		codexWeeklyAuth("b", 50, reset.Add(10*time.Minute)),
-		claudeAuthResettingAt("c", reset.Add(20*time.Minute)),
-	), "a", "c", "a", "c")
-}
-
-func TestSoonestResetSelector_AffinityKeepsSessionWhileNewSessionsRotate(t *testing.T) {
+func TestSoonestResetSelector_AffinityDrainsSoonestAndKeepsBoundSession(t *testing.T) {
 	reset := time.Now().Add(2 * day)
 	manager := newSoonestResetManager(t, nil,
-		codexWeeklyAuth("soonest-rotate-a", 50, reset),
-		codexWeeklyAuth("soonest-rotate-b", 50, reset.Add(10*time.Minute)),
-		codexWeeklyAuth("soonest-rotate-c", 50, reset.Add(20*time.Minute)),
+		codexWeeklyAuth("soonest-drain-a", 50, reset.Add(40*time.Minute)),
+		codexWeeklyAuth("soonest-drain-b", 50, reset.Add(10*time.Minute)),
+		codexWeeklyAuth("soonest-drain-c", 50, reset),
 	)
-	first := pickSession(t, manager, "first")
-	seen := map[string]bool{first: true}
-	for _, session := range []string{"second", "third"} {
-		seen[pickSession(t, manager, session)] = true
-		if got := pickSession(t, manager, "first"); got != first {
-			t.Fatalf("bound session = %q, want %q", got, first)
+	for _, session := range []string{"first", "second", "third"} {
+		if got := pickSession(t, manager, session); got != "soonest-drain-c" {
+			t.Fatalf("new session %q = %q, want soonest-drain-c", session, got)
 		}
 	}
-	if len(seen) != 3 {
-		t.Fatalf("new sessions picked %v, want three accounts", seen)
+
+	markWithHeaders(manager, "soonest-drain-a", codexWeeklyHeaders(reset.Add(-30*time.Minute)))
+	if got := pickSession(t, manager, "first"); got != "soonest-drain-c" {
+		t.Fatalf("bound session = %q, want soonest-drain-c", got)
+	}
+	if got := pickSession(t, manager, "fourth"); got != "soonest-drain-a" {
+		t.Fatalf("new session after reorder = %q, want soonest-drain-a", got)
 	}
 }
