@@ -240,6 +240,103 @@ test('keeps the exact quotaResetDelay of an ACP quota error', async () => {
   ]);
 });
 
+const notice = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 72h45m33s.';
+
+const retryInfo = (retryDelay: string) => ({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay });
+
+async function quotaReply(response: Response, retryAfter: string | null, details: object[]) {
+  assert.equal(response.status, 429);
+  assert.match(response.headers.get('content-type') ?? '', /^application\/json/u);
+  assert.equal(response.headers.get('retry-after'), retryAfter);
+  const { error } = await response.json();
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.deepEqual(error.details, details.length === 0 ? undefined : details);
+  return error.message as string;
+}
+
+const prompted = (since: number) => calls.slice(since).filter((each) => each.method === 'session/prompt').length;
+
+const textActions = ['generateContent', 'streamGenerateContent'];
+
+test('maps an in-band quota notice to 429 on text and structured calls without a repair prompt', async () => {
+  for (const action of textActions) {
+    for (const generationConfig of [{}, { responseJsonSchema: schema }]) {
+      const since = calls.length;
+      const response = await post('gemini-4-hydrogen', action, { ...user({ text: 'INBAND' }), generationConfig });
+      assert.equal(await quotaReply(response, '261933', [retryInfo('261933s')]), notice);
+      assert.equal(prompted(since), 1);
+    }
+  }
+});
+
+test('maps an in-band quota notice split across streamed chunks to 429', async () => {
+  const response = await post('gemini-4-neon', 'streamGenerateContent', user({ text: 'INBANDSPLIT' }));
+  assert.equal(await quotaReply(response, '261933', [retryInfo('261933s')]), notice);
+});
+
+test('maps an in-band quota notice to 429 when a stop sequence matches inside it', async () => {
+  for (const action of textActions) {
+    for (const stopSequences of [['\n'], ['quota'], ['Resets']]) {
+      const response = await post('gemini-4-neon', action, {
+        ...user({ text: 'INBAND' }),
+        generationConfig: { stopSequences },
+      });
+      assert.equal(await quotaReply(response, '261933', [retryInfo('261933s')]), notice);
+    }
+  }
+});
+
+test('maps a quota error session update to 429 with QuotaFailure despite token usage', async () => {
+  for (const generationConfig of [{}, { responseJsonSchema: schema }]) {
+    const response = await post('gemini-4-neon', 'generateContent', { ...user({ text: 'ERRORUPDATE' }), generationConfig });
+    await quotaReply(response, '9', [retryInfo('9s'), quotaFailure]);
+  }
+  const late = await post('gemini-4-neon', 'generateContent', user({ text: 'LATEERROR' }));
+  await quotaReply(late, '9', [retryInfo('9s'), quotaFailure]);
+});
+
+test('aborts the stream when a quota error session update follows streamed text', async () => {
+  const response = await post('gemini-4-neon', 'streamGenerateContent', user({ text: 'LATEERROR' }));
+  assert.equal(response.status, 200);
+  await assert.rejects(response.text());
+});
+
+test('maps an in-band quota notice on the repair prompt to 429 instead of 422', async () => {
+  const since = calls.length;
+  const response = await post('gemini-4-carbon', 'generateContent', {
+    ...user({ text: 'INBANDREPAIR' }),
+    generationConfig: { responseJsonSchema: schema },
+  });
+  assert.equal(await quotaReply(response, '261933', [retryInfo('261933s')]), notice);
+  assert.equal(prompted(since), 2);
+});
+
+test('returns 200 for replies that only mention quota or start with an unrelated warning', async () => {
+  for (const action of textActions) {
+    for (const [text, reply] of [
+      ['MENTIONS', 'Your quota is fine: no 429 or RESOURCE_EXHAUSTED here.'],
+      ['WARNONLY', '⚠ Be careful'],
+      ['WARNMETERED', '⚠ Individual quota reached.'],
+    ] as const) {
+      const response = await post('gemini-4-neon', action, user({ text }));
+      assert.equal(response.status, 200, text);
+      const got = action === 'generateContent'
+        ? (await response.json()).candidates[0].content.parts[0].text
+        : (await streamedText(response)).text;
+      assert.equal(got, reply, text);
+    }
+    const json = await post('gemini-4-neon', action, {
+      ...user({ text: 'MENTIONJSON' }),
+      generationConfig: { responseJsonSchema: schema },
+    });
+    assert.equal(json.status, 200);
+    const got = action === 'generateContent'
+      ? (await json.json()).candidates[0].content.parts[0].text
+      : (await streamedText(json)).text;
+    assert.deepEqual(JSON.parse(got), { name: 'quota 429 RESOURCE_EXHAUSTED' });
+  }
+});
+
 test('parses structured and prose retry delays', () => {
   assert.deepEqual(retryHint('{"retryDelay":"12s"}'), { retryDelay: '12s', retryAfter: 12 });
   assert.deepEqual(retryHint('{"quotaResetDelay":"1m30.5s"}'), { retryDelay: '1m30.5s', retryAfter: 91 });
@@ -985,6 +1082,28 @@ describe('GET /usage', () => {
     const response = await postImage('CANTGEN');
     assert.equal(response.status, 502);
     assert.match((await response.json()).error.message, /^generate_image produced no image: stopReason=end_turn\n/u);
+  });
+
+  const postText = (text: string) =>
+    fetch(`http://127.0.0.1:${usagePool.port}/v1beta/models/gemini-4-neon:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-agy-account': other },
+      body: JSON.stringify(user({ text })),
+    });
+
+  test('takes the retry delay of a delay-free in-band quota notice from an exhausted Gemini bucket', async () => {
+    clock = Date.parse('2026-12-06T09:10:42Z');
+    await fixture('helium', { stdout: envelope(weeklyGroups(0, 1)) });
+    const response = await postText('INBANDBARE');
+    assert.equal(await quotaReply(response, '161624', [retryInfo('161624s')]), '⚠ Individual quota reached.');
+  });
+
+  test('returns 429 without a retry delay for a delay-free in-band quota notice when usage gives none', async () => {
+    for (const value of [{ stdout: envelope(weeklyGroups(0.5, 0)) }, { code: 1, stderr: 'down' }]) {
+      expireCache();
+      await fixture('helium', value);
+      await quotaReply(await postText('INBANDBARE'), null, []);
+    }
   });
 
   test('keeps IMAGE_SAFETY with HTTP 200 when a Gemini usage bucket is exhausted', async () => {
