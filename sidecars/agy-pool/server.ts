@@ -870,8 +870,8 @@ async function generate(
     if (cancelled) return;
     if ('aspectRatio' in turn) {
       await generateImage(worker, response, sessionId, turn, urlModel, stream, () => cancelled, usage, now);
-    } else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled);
-    else await plain(worker, response, sessionId, turn, stream, () => cancelled);
+    } else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled, usage, now);
+    else await plain(worker, response, sessionId, turn, stream, () => cancelled, usage, now);
   } catch (error) {
     if (cancelled) return;
     if (!response.headersSent) sendError(response, httpError(error));
@@ -887,6 +887,65 @@ async function generate(
   }
 }
 
+const unmetered = ({ inputTokens, outputTokens, thoughtTokens, totalTokens }: Usage) =>
+  inputTokens === 0 && outputTokens === 0 && thoughtTokens === 0 && totalTokens === 0;
+
+async function promptText(
+  worker: Worker,
+  sessionId: string,
+  blocks: Block[],
+  onChunk: (chunk: string) => void,
+  usage: () => Promise<RawAccountUsage>,
+  now: () => number,
+) {
+  let held = '';
+  let released = false;
+  let quota: { message: string; text: string } | undefined;
+  const failures = new Map<string, JsonObject>();
+  const result = await worker.prompt(
+    sessionId,
+    blocks,
+    (chunk) => {
+      if (quota !== undefined) return;
+      if (released) {
+        onChunk(chunk);
+        return;
+      }
+      held += chunk;
+      const start = held.trimStart();
+      if (start === '' || start.startsWith('⚠')) return;
+      released = true;
+      onChunk(held);
+      held = '';
+    },
+    (update) => {
+      const { sessionUpdate, ...rest } = update;
+      if (sessionUpdate !== 'error') return;
+      const said = stringLeaves(rest).join('\n');
+      const text = `${said}\n${JSON.stringify(rest)}`;
+      if (quota !== undefined || !quotaPattern.test(text)) return;
+      quota = { message: said.trim() || 'agy hit a quota limit', text };
+      for (const failure of quotaFailures(rest)) failures.set(JSON.stringify(failure), failure);
+    },
+  );
+  if (
+    quota === undefined &&
+    !released &&
+    unmetered(result.usage) &&
+    held.trimStart().startsWith('⚠') &&
+    quotaPattern.test(held)
+  ) {
+    quota = { message: held.trim(), text: held };
+    for (const failure of quotaFailures(held)) failures.set(JSON.stringify(failure), failure);
+  }
+  if (quota !== undefined) {
+    const retry = retryHint(quota.text);
+    const exhausted = retry === undefined ? await exhaustedGemini(usage, now()) : undefined;
+    throw new HttpError(429, quota.message, retry ?? exhausted?.retry, [...failures.values()]);
+  }
+  return { result, rest: released ? '' : held };
+}
+
 async function plain(
   worker: Worker,
   response: ServerResponse,
@@ -894,6 +953,8 @@ async function plain(
   turn: Turn,
   stream: boolean,
   cancelled: () => boolean,
+  usage: () => Promise<RawAccountUsage>,
+  now: () => number,
 ) {
   let text = '';
   const filter = new StopFilter(turn.stops);
@@ -904,11 +965,19 @@ async function plain(
     if (!response.headersSent) response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.write(sse(geminiResponse(turn.model, piece)));
   };
-  const result = await worker.prompt(sessionId, turn.blocks, (chunk) => {
-    const wasStopped = filter.stopped;
-    emit(filter.push(chunk));
-    if (!wasStopped && filter.stopped) worker.notify('session/cancel', { sessionId });
-  });
+  const { result, rest } = await promptText(
+    worker,
+    sessionId,
+    turn.blocks,
+    (chunk) => {
+      const wasStopped = filter.stopped;
+      emit(filter.push(chunk));
+      if (!wasStopped && filter.stopped) worker.notify('session/cancel', { sessionId });
+    },
+    usage,
+    now,
+  );
+  emit(filter.push(rest));
   emit(filter.flush());
   if (filter.stopped) result.stopReason = 'end_turn';
   if (cancelled()) return;
@@ -927,13 +996,22 @@ async function structured(
   turn: Turn,
   stream: boolean,
   cancelled: () => boolean,
+  usage: () => Promise<RawAccountUsage>,
+  now: () => number,
 ) {
   const ask = async (blocks: Block[]) => {
     let text = '';
-    const result = await worker.prompt(sessionId, blocks, (chunk) => {
-      text += chunk;
-    });
-    return { result, verdict: checkReply(applyStops(text, turn.stops), turn.schema) };
+    const { result, rest } = await promptText(
+      worker,
+      sessionId,
+      blocks,
+      (chunk) => {
+        text += chunk;
+      },
+      usage,
+      now,
+    );
+    return { result, verdict: checkReply(applyStops(text + rest, turn.stops), turn.schema) };
   };
   const first = await ask(turn.blocks);
   let { result, verdict } = first;

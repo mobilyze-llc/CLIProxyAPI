@@ -8,6 +8,7 @@ const log = join(process.env.HOME, 'acp.log');
 const profile = basename(process.env.HOME);
 const prompts = new Map();
 const alwaysBad = new Set();
+const quotaOnRepair = new Set();
 const tuples = new Map();
 const waiting = new Map();
 const usage = { inputTokens: 10, outputTokens: 5, thoughtTokens: 1, totalTokens: 15 };
@@ -192,9 +193,57 @@ function prompt(id, { sessionId, prompt: blocks }) {
   const image = blocks.find((block) => block.type === 'image');
   if (agent === 'wandermuse-image') return void imageTurn(id, sessionId, text);
   if (text.includes('BADALWAYS')) alwaysBad.add(sessionId);
+  if (text.includes('INBANDREPAIR')) quotaOnRepair.add(sessionId);
   if (text.includes('TUPLE')) tuples.set(sessionId, text.includes('TUPLEBAD'));
   const done = () => write({ id, result: { stopReason: 'end_turn', usage } });
-  if (text.includes('QUOTARESET')) {
+  const unmetered = () => write({ id, result: { stopReason: 'end_turn' } });
+  const notice = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 72h45m33s.\n';
+  const quotaError = {
+    sessionUpdate: 'error',
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '9s' }],
+    },
+  };
+  if (text.includes('INBANDSPLIT')) {
+    update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+    chunk(sessionId, '\n');
+    chunk(sessionId, notice.slice(0, 16));
+    chunk(sessionId, notice.slice(16));
+    unmetered();
+  } else if (text.includes('INBANDBARE')) {
+    chunk(sessionId, '\n⚠ Individual quota reached.\n');
+    unmetered();
+  } else if (quotaOnRepair.has(sessionId)) {
+    chunk(sessionId, count === 1 ? 'not json' : `\n${notice}`);
+    if (count === 1) done();
+    else unmetered();
+  } else if (text.includes('INBAND')) {
+    update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+    chunk(sessionId, `\n${notice}`);
+    unmetered();
+  } else if (text.includes('ERRORUPDATE')) {
+    update(sessionId, quotaError);
+    done();
+  } else if (text.includes('LATEERROR')) {
+    chunk(sessionId, 'Hello');
+    update(sessionId, quotaError);
+    chunk(sessionId, ' world');
+    done();
+  } else if (text.includes('WARNONLY')) {
+    chunk(sessionId, '⚠ Be careful');
+    unmetered();
+  } else if (text.includes('WARNMETERED')) {
+    chunk(sessionId, '⚠ Individual quota reached.');
+    done();
+  } else if (text.includes('MENTIONJSON')) {
+    chunk(sessionId, '{"name": "quota 429 RESOURCE_EXHAUSTED"}');
+    unmetered();
+  } else if (text.includes('MENTIONS')) {
+    chunk(sessionId, 'Your quota is fine: no 429 or RESOURCE_EXHAUSTED here.');
+    unmetered();
+  } else if (text.includes('QUOTARESET')) {
     write({
       id,
       error: {

@@ -64,6 +64,9 @@ Add one auth file per account to the auth directory. A higher `priority` drains 
 - An ACP quota error returns `429`. When the error states a delay (`retryDelay`,
   `quotaResetDelay` or prose such as "retry in 42s"), the reply carries a `RetryInfo` detail with
   the exact delay and a `Retry-After` header in whole seconds.
+- A quota `error` session update, or a reply that is only a `⚠` quota notice with zero token
+  usage, also returns `429`. A notice without a delay takes the reset time of an exhausted Gemini
+  bucket from `agy usage`.
 - `stopSequences` truncate the reply at the earliest match. `maxOutputTokens` and `temperature`
   are accepted and ignored, because ACP has no such settings.
 - Tool declarations, non-image inline data, non-text output modalities and `candidateCount`
