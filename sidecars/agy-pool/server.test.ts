@@ -515,6 +515,17 @@ test('streams an image found by scanning the session brain directory', async () 
   assert.equal(candidate.finishReason, 'STOP');
 });
 
+test('routes gemini-nano-banana-3 to the image worker for both methods', async () => {
+  for (const method of ['generateContent', 'streamGenerateContent']) {
+    const response = await post('gemini-nano-banana-3', method, user({ text: 'a lighthouse' }));
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    const body = method === 'generateContent' ? JSON.parse(text) : JSON.parse(text.split('\n\n')[0]?.slice('data: '.length) ?? '');
+    assert.deepEqual(body.candidates[0].content.parts, [{ inlineData: { mimeType: 'image/png', data: png } }]);
+    assert.equal(body.modelVersion, 'gemini-nano-banana-3');
+  }
+});
+
 test('writes reference images for generate_image and deletes them afterwards', async () => {
   const response = await post('gemini-3-pro-image-preview', 'generateContent', {
     contents: [

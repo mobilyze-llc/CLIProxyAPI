@@ -74,9 +74,9 @@ Add one auth file per account to the auth directory. A higher `priority` drains 
 
 ### Images
 
-- `gemini-3.1-flash-image`, `gemini-nano-banana-2.1` and `gemini-3-pro-image-preview` run on the
-  account's `wandermuse-image` agent, which may call only `generate_image`. Antigravity picks the
-  image model; the ID is echoed in `modelVersion`.
+- `gemini-3.1-flash-image`, `gemini-nano-banana-2.1`, `gemini-3-pro-image-preview` and
+  `gemini-nano-banana-3` run on the account's `wandermuse-image` agent, which may call only
+  `generate_image`. Antigravity picks the image model; the ID is echoed in `modelVersion`.
 - The prompt is the system instruction and the text parts. Up to 3 inline images are written to
   `workspace/.agy-pool-inputs/<request>/` as `image_paths` and deleted after the request.
 - `imageConfig.aspectRatio` defaults to `1:1`. A ratio outside `1:1`, `2:3`, `3:2`, `3:4`, `4:3`,

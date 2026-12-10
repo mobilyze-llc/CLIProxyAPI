@@ -70,7 +70,7 @@ Call generate_image once with exactly the prompt, image_name, aspect_ratio and i
 Then call finish. Do not rewrite the prompt and do not retry.
 `;
 
-const imageModelIds = ['gemini-3.1-flash-image', 'gemini-nano-banana-2.1', 'gemini-3-pro-image-preview'];
+const imageModelIds = ['gemini-3.1-flash-image', 'gemini-nano-banana-2.1', 'gemini-3-pro-image-preview', 'gemini-nano-banana-3'];
 
 const imageOrchestratorModel = 'gemini-4-hydrogen-low';
 

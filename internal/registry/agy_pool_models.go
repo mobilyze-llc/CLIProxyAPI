@@ -14,6 +14,7 @@ var agyPoolImageModels = []struct{ id, name string }{
 	{"gemini-3.1-flash-image", "Gemini 3.1 Flash Image"},
 	{"gemini-nano-banana-2.1", "Gemini Nano Banana 2.1"},
 	{"gemini-3-pro-image-preview", "Gemini 3 Pro Image Preview"},
+	{"gemini-nano-banana-3", "Gemini Nano Banana 3"},
 }
 
 // GetAgyPoolModels returns the models the agy ACP sidecar serves: each family's base ID,

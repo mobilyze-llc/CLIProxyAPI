@@ -49,7 +49,7 @@ func TestGetAgyPoolModels(t *testing.T) {
 		}
 		count += len(ids)
 	}
-	for _, id := range []string{"gemini-3.1-flash-image", "gemini-nano-banana-2.1", "gemini-3-pro-image-preview"} {
+	for _, id := range []string{"gemini-3.1-flash-image", "gemini-nano-banana-2.1", "gemini-3-pro-image-preview", "gemini-nano-banana-3"} {
 		model := models[id]
 		if model == nil {
 			t.Fatalf("missing %s", id)
@@ -62,7 +62,10 @@ func TestGetAgyPoolModels(t *testing.T) {
 		}
 		count++
 	}
-	if len(models) != count || count != 17 {
-		t.Fatalf("GetAgyPoolModels returned %d models, want %d (17)", len(models), count)
+	if name := models["gemini-nano-banana-3"].DisplayName; name != "Gemini Nano Banana 3" {
+		t.Fatalf("gemini-nano-banana-3 display name = %q, want %q", name, "Gemini Nano Banana 3")
+	}
+	if len(models) != count || count != 18 {
+		t.Fatalf("GetAgyPoolModels returned %d models, want %d (18)", len(models), count)
 	}
 }
