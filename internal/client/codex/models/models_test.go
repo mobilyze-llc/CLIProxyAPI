@@ -3,6 +3,7 @@ package models
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -1770,18 +1771,136 @@ func TestCodexClientModelsResponse_NonTemplateCatalogStaysWithinOneMiB(t *testin
 }
 
 func TestCodexClientModelsResponse_PreservesForkTemplateInstructions(t *testing.T) {
-	ids := []string{"gpt-6.2-sol", "gpt-6.2-astra"}
-	available := []map[string]any{{"id": ids[0]}, {"id": ids[1]}}
+	ids := []string{"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
+	available := []map[string]any{{"id": ids[0]}, {"id": ids[1]}, {"id": ids[2]}}
 	catalog := BuildResponseForClient(available, nil, false, "")
 	entries, _ := catalog["models"].([]map[string]any)
-	instructions := make(map[string]string, len(entries))
+	bySlug := make(map[string]map[string]any, len(entries))
 	for _, entry := range entries {
-		instructions[stringModelValue(entry, "slug")] = stringModelValue(entry, "base_instructions")
+		bySlug[stringModelValue(entry, "slug")] = entry
 	}
 	for _, id := range ids {
-		if len(instructions[id]) < 1000 {
+		if len(stringModelValue(bySlug[id], "base_instructions")) < 1000 {
 			t.Errorf("Codex template %s lost its full instructions", id)
 		}
+	}
+
+	fallbackData, errRead := os.ReadFile("../../../registry/models/codex_client_model_fallbacks.json")
+	if errRead != nil {
+		t.Fatalf("read native fallback fixture: %v", errRead)
+	}
+	var fallbacks []map[string]any
+	if errUnmarshal := json.Unmarshal(fallbackData, &fallbacks); errUnmarshal != nil {
+		t.Fatalf("decode fallbacks: %v", errUnmarshal)
+	}
+	var native map[string]any
+	for _, fallback := range fallbacks {
+		if fallback["slug"] == "gpt-6.3-astra" {
+			native = fallback
+		}
+	}
+	astra := bySlug["gpt-6.3-astra"]
+	if native == nil || astra == nil {
+		t.Fatalf("gpt-6.3-astra native = %v, response = %v", native != nil, astra != nil)
+	}
+	if astra["base_instructions"] != native["base_instructions"] {
+		t.Error("gpt-6.3-astra base_instructions differ from the native record")
+	}
+	gotMessages, errGot := json.Marshal(astra["model_messages"])
+	wantMessages, errWant := json.Marshal(native["model_messages"])
+	if errGot != nil || errWant != nil {
+		t.Fatalf("marshal model_messages: %v, %v", errGot, errWant)
+	}
+	if !bytes.Equal(gotMessages, wantMessages) {
+		t.Error("gpt-6.3-astra model_messages differ from the native record")
+	}
+	if got := fmt.Sprint(astra["context_window"]); got != "272000" {
+		t.Errorf("gpt-6.3-astra context_window = %s, want 272000", got)
+	}
+	if got := fmt.Sprint(astra["max_context_window"]); got != "872000" {
+		t.Errorf("gpt-6.3-astra max_context_window = %s, want 872000", got)
+	}
+}
+
+func TestCodexClientModelsResponse_GatesPersistentReasoningByClientVersion(t *testing.T) {
+	allLevels := []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+	tests := []struct {
+		version     string
+		wantEfforts []string
+	}{
+		{version: "", wantEfforts: allLevels},
+		{version: "cpa", wantEfforts: allLevels},
+		{version: "0.177.1", wantEfforts: allLevels},
+		{version: "0.180.0", wantEfforts: allLevels},
+		{version: "0.177.0", wantEfforts: allLevels[:6]},
+		{version: "0.169.0", wantEfforts: allLevels[:6]},
+		{version: "0.143.9", wantEfforts: allLevels[:4]},
+	}
+	sources := []struct {
+		name  string
+		model map[string]any
+	}{
+		{name: "native template", model: map[string]any{"id": "gpt-6.3-astra"}},
+		{name: "thinking metadata", model: map[string]any{"id": "home-persistent-reasoning-test", "thinking": &registry.ThinkingSupport{Levels: allLevels}}},
+	}
+
+	for _, source := range sources {
+		for _, tt := range tests {
+			t.Run(source.name+"/"+tt.version, func(t *testing.T) {
+				resp := BuildResponseForClient([]map[string]any{source.model}, nil, false, tt.version)
+				models, _ := resp["models"].([]map[string]any)
+				var entry map[string]any
+				for _, model := range models {
+					if stringModelValue(model, "slug") == source.model["id"] {
+						entry = model
+					}
+				}
+				if entry == nil {
+					t.Fatalf("models = %#v, want %s", resp["models"], source.model["id"])
+				}
+				rawLevels, _ := entry["supported_reasoning_levels"].([]any)
+				efforts := make([]string, 0, len(rawLevels))
+				for _, rawLevel := range rawLevels {
+					level, _ := rawLevel.(map[string]any)
+					effort := stringModelValue(level, "effort")
+					efforts = append(efforts, effort)
+					if effort == "persistent" && source.model["thinking"] != nil && stringModelValue(level, "description") != "Keep working on long-running tasks" {
+						t.Errorf("persistent description = %q", stringModelValue(level, "description"))
+					}
+				}
+				if fmt.Sprint(efforts) != fmt.Sprint(tt.wantEfforts) {
+					t.Fatalf("efforts = %v, want %v", efforts, tt.wantEfforts)
+				}
+				defaultLevel := stringModelValue(entry, "default_reasoning_level")
+				found := false
+				for _, effort := range efforts {
+					found = found || effort == defaultLevel
+				}
+				if !found {
+					t.Fatalf("default_reasoning_level = %q, want one of %v", defaultLevel, efforts)
+				}
+			})
+		}
+	}
+}
+
+func TestSanitizeCodexClientReasoningMetadataReplacesUnsupportedPersistentDefault(t *testing.T) {
+	entry := map[string]any{
+		"supported_reasoning_levels": []any{
+			map[string]any{"effort": "max"},
+			map[string]any{"effort": "ultra"},
+			map[string]any{"effort": "persistent"},
+		},
+		"default_reasoning_level": "persistent",
+	}
+	sanitizeCodexClientReasoningMetadata(entry, "0.177.0")
+
+	encodedEntry, errMarshal := json.Marshal(entry)
+	if errMarshal != nil {
+		t.Fatalf("marshal model metadata: %v", errMarshal)
+	}
+	if got, want := string(encodedEntry), `{"default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"max"},{"effort":"ultra"}]}`; got != want {
+		t.Fatalf("model metadata JSON = %s, want %s", got, want)
 	}
 }
 
