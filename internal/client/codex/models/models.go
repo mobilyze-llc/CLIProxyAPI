@@ -9,8 +9,11 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
+
+const codexClientCatalogMaxBytes = 1 << 20
 
 type codexClientModelsPayload struct {
 	Models []map[string]any `json:"models"`
@@ -99,7 +102,35 @@ func MarshalCompact(payload any) ([]byte, error) {
 	if errEncode := encoder.Encode(payload); errEncode != nil {
 		return nil, errEncode
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	body := bytes.TrimRight(buf.Bytes(), "\n")
+	if len(body) < codexClientCatalogMaxBytes {
+		return body, nil
+	}
+	return deduplicateCodexCatalogBaseInstructions(body)
+}
+
+func deduplicateCodexCatalogBaseInstructions(body []byte) ([]byte, error) {
+	doc := ojson.NewDoc(body)
+	models := doc.Get("models")
+	if !models.IsArray() {
+		return body, nil
+	}
+	changed := false
+	for idx, entry := range models.Array() {
+		base := entry.Get("base_instructions")
+		tmpl := entry.Get("model_messages.instructions_template")
+		if base.Type != ojson.String || tmpl.Type != ojson.String || base.String() == "" || base.String() != tmpl.String() {
+			continue
+		}
+		if errSet := doc.Set("models."+strconv.Itoa(idx)+".base_instructions", ""); errSet != nil {
+			return nil, errSet
+		}
+		changed = true
+	}
+	if !changed {
+		return body, nil
+	}
+	return doc.Bytes(), nil
 }
 
 func buildCodexClientModels(models []map[string]any, providersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
