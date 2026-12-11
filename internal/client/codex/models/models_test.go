@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -1714,6 +1715,172 @@ func TestMarshalCompactJSONIsSingleLine(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte(`line1\nline2`)) {
 		t.Fatalf("expected escaped newline inside the string, got %s", body)
+	}
+}
+
+func TestMarshalCompactDeduplicatesBaseInstructionsAtOneMiB(t *testing.T) {
+	const instructions = "You are Codex <tag>"
+	cases := []struct {
+		name     string
+		target   map[string]any
+		size     int
+		wantBase any
+	}{
+		{"below limit keeps identical", templateEntry(instructions, instructions), codexClientCatalogMaxBytes - 1, instructions},
+		{"at limit clears identical", templateEntry(instructions, instructions), codexClientCatalogMaxBytes, ""},
+		{"above limit clears identical", templateEntry(instructions, instructions), codexClientCatalogMaxBytes + 1, ""},
+		{"trailing space differs", templateEntry(instructions, instructions+" "), codexClientCatalogMaxBytes, instructions},
+		{"trailing newline differs", templateEntry(instructions+"\n", instructions), codexClientCatalogMaxBytes, instructions + "\n"},
+		{"empty base", templateEntry("", ""), codexClientCatalogMaxBytes, ""},
+		{"missing base", map[string]any{"slug": "first", "model_messages": map[string]any{"instructions_template": instructions}}, codexClientCatalogMaxBytes, nil},
+		{"missing template", map[string]any{"slug": "first", "base_instructions": instructions}, codexClientCatalogMaxBytes, instructions},
+		{"non-string template", map[string]any{"slug": "first", "base_instructions": instructions, "model_messages": map[string]any{"instructions_template": 7}}, codexClientCatalogMaxBytes, instructions},
+		{"non-string base", map[string]any{"slug": "first", "base_instructions": []any{instructions}, "model_messages": map[string]any{"instructions_template": instructions}}, codexClientCatalogMaxBytes, []any{instructions}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := paddedCatalog(t, tc.target, tc.size)
+			before, errBefore := json.Marshal(payload)
+			if errBefore != nil {
+				t.Fatalf("marshal payload: %v", errBefore)
+			}
+			raw := encodeCatalogForTest(t, payload)
+			if len(raw) != tc.size {
+				t.Fatalf("fixture size = %d, want %d", len(raw), tc.size)
+			}
+
+			body, errMarshal := MarshalCompact(payload)
+			if errMarshal != nil {
+				t.Fatalf("MarshalCompact: %v", errMarshal)
+			}
+
+			after, errAfter := json.Marshal(payload)
+			if errAfter != nil {
+				t.Fatalf("marshal payload: %v", errAfter)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("MarshalCompact mutated the caller payload")
+			}
+			if bytes.Contains(body, []byte("\n")) || !bytes.Contains(body, []byte("<tag>")) {
+				t.Fatalf("expected single-line JSON with unescaped HTML")
+			}
+			var decoded struct {
+				Models []map[string]any `json:"models"`
+			}
+			if errUnmarshal := json.Unmarshal(body, &decoded); errUnmarshal != nil {
+				t.Fatalf("decode body: %v", errUnmarshal)
+			}
+			if len(decoded.Models) != 2 || decoded.Models[0]["slug"] != "first" || decoded.Models[1]["slug"] != "pad" {
+				t.Fatalf("model order changed")
+			}
+			first := decoded.Models[0]
+			gotBase, hasBase := first["base_instructions"]
+			if tc.wantBase == nil {
+				if hasBase {
+					t.Fatalf("base_instructions appeared: %v", gotBase)
+				}
+			} else if fmt.Sprint(gotBase) != fmt.Sprint(tc.wantBase) {
+				t.Fatalf("base_instructions = %q, want %q", gotBase, tc.wantBase)
+			}
+			gotMessages, _ := json.Marshal(first["model_messages"])
+			wantMessages, _ := json.Marshal(tc.target["model_messages"])
+			if !bytes.Equal(gotMessages, wantMessages) {
+				t.Fatalf("model_messages = %s, want %s", gotMessages, wantMessages)
+			}
+			if first["description"] != "keep <tag> metadata" {
+				t.Fatalf("description = %v", first["description"])
+			}
+			if fmt.Sprint(gotBase) == fmt.Sprint(tc.target["base_instructions"]) && !bytes.Equal(body, raw) {
+				t.Fatal("expected unchanged catalog bytes")
+			}
+		})
+	}
+}
+
+func templateEntry(base, template string) map[string]any {
+	return map[string]any{
+		"slug":              "first",
+		"base_instructions": base,
+		"model_messages":    map[string]any{"instructions_template": template},
+	}
+}
+
+func paddedCatalog(t *testing.T, target map[string]any, size int) map[string]any {
+	t.Helper()
+	target["description"] = "keep <tag> metadata"
+	pad := map[string]any{"slug": "pad", "padding": ""}
+	payload := map[string]any{"models": []any{target, pad}}
+	pad["padding"] = strings.Repeat("x", size-len(encodeCatalogForTest(t, payload)))
+	return payload
+}
+
+func encodeCatalogForTest(t *testing.T, payload any) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if errEncode := encoder.Encode(payload); errEncode != nil {
+		t.Fatalf("encode: %v", errEncode)
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
+func TestMarshalCompactKeepsLiveSizedCatalogBelowOneMiB(t *testing.T) {
+	ids := []string{
+		"gpt-6.3-astra",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.1-terra",
+		"gpt-6.1-sol",
+		"gpt-6-astra",
+		"gpt-6-sol",
+		"gpt-6-luna",
+		"gpt-5.6-sol",
+		"gpt-5.6-terra",
+		"gpt-5.6-luna",
+		"codex-auto-review",
+		"gpt-6-chat-thinking",
+	}
+	for index := 0; index < 60; index++ {
+		ids = append(ids, fmt.Sprintf("custom-model-%d", index))
+	}
+	available := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		available = append(available, map[string]any{"id": id})
+	}
+
+	resp := BuildResponseForClient(available, nil, false, "")
+	raw := encodeCatalogForTest(t, resp)
+	body, errMarshal := MarshalCompact(resp)
+	if errMarshal != nil {
+		t.Fatalf("MarshalCompact: %v", errMarshal)
+	}
+	t.Logf("catalog bytes before deduplication = %d, after = %d", len(raw), len(body))
+	if len(body) >= codexClientCatalogMaxBytes {
+		t.Fatalf("catalog size = %d bytes, want < 1MiB", len(body))
+	}
+
+	var decoded struct {
+		Models []map[string]any `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(body, &decoded); errUnmarshal != nil {
+		t.Fatalf("decode body: %v", errUnmarshal)
+	}
+	var astra map[string]any
+	for _, entry := range decoded.Models {
+		if entry["slug"] == "gpt-6.3-astra" {
+			astra = entry
+		}
+	}
+	if astra == nil {
+		t.Fatal("gpt-6.3-astra missing from catalog")
+	}
+	if astra["base_instructions"] != "" {
+		t.Fatalf("gpt-6.3-astra base_instructions length = %d, want empty", len(fmt.Sprint(astra["base_instructions"])))
+	}
+	messages, _ := astra["model_messages"].(map[string]any)
+	if len(stringModelValue(messages, "instructions_template")) < 1000 {
+		t.Fatal("gpt-6.3-astra lost its instructions_template")
 	}
 }
 
