@@ -90,7 +90,7 @@ func TestCodexPaidModelFallbacksYieldToRemoteCatalog(t *testing.T) {
 		}
 		if astra.NativeCapabilities == nil || astra.NativeCapabilities.WebSearch == nil ||
 			!*astra.NativeCapabilities.WebSearch ||
-			!astra.SupportConfigurationUpdate || !slices.Contains(astra.Thinking.Levels, "ultra") {
+			!astra.SupportConfigurationUpdate || !slices.Contains(astra.Thinking.Modes, "ultra") {
 			t.Fatalf("%s: gpt-6.2-astra lost native metadata: %+v", tier, astra)
 		}
 		if tier == "pro" {
@@ -107,8 +107,9 @@ func TestCodexPaidModelFallbacksYieldToRemoteCatalog(t *testing.T) {
 				t.Fatalf("%s: gpt-6.3-astra input modalities = %v, want %q", tier, astra63.SupportedInputModalities, modality)
 			}
 		}
-		if astra63.Thinking == nil || !slices.Equal(astra63.Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}) {
-			t.Fatalf("%s: gpt-6.3-astra thinking = %+v, want all seven levels", tier, astra63.Thinking)
+		if astra63.Thinking == nil || !slices.Equal(astra63.Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max"}) ||
+			!slices.Equal(astra63.Thinking.Modes, []string{"ultra", "persistent"}) {
+			t.Fatalf("%s: gpt-6.3-astra thinking = %+v, want five levels and both modes", tier, astra63.Thinking)
 		}
 		if astra63.NativeCapabilities == nil || astra63.NativeCapabilities.WebSearch == nil ||
 			!*astra63.NativeCapabilities.WebSearch || !astra63.SupportConfigurationUpdate {
