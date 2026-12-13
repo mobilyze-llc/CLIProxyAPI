@@ -23,7 +23,7 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 }
 
 func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
-	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}}
+	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}, Modes: []string{" Persistent ", "persistent"}}
 	info := ResolveModelInfo("custom-model", "codex", support)
 	if info == nil || info.Thinking == nil {
 		t.Fatalf("ResolveModelInfo() = %+v, want explicit thinking support", info)
@@ -32,6 +32,10 @@ func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
 		t.Fatalf("normalized levels = %v, want [xhigh high]", got)
 	}
 	support.Levels[0] = "low"
+	support.Modes[0] = "ultra"
+	if got := info.Thinking.Modes; len(got) != 1 || got[0] != "persistent" {
+		t.Fatalf("normalized modes = %v, want [persistent]", got)
+	}
 	if info.Thinking.Levels[0] != "xhigh" {
 		t.Fatal("resolved thinking support shares mutable config storage")
 	}

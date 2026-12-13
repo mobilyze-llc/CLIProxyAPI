@@ -6,6 +6,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -161,6 +162,8 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes, not ordered reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -892,9 +895,8 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {

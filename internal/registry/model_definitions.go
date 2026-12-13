@@ -197,7 +197,8 @@ func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {
 		ContextLength:            500000,
 		SupportedInputModalities: []string{"text", "image"},
 		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+			Levels: []string{"low", "medium", "high", "xhigh", "max"},
+			Modes:  []string{"ultra"},
 		},
 	})
 }
@@ -609,6 +610,7 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 		data.Vertex,
 		data.AIStudio,
 		data.CodexPro,
+		codexPaidModelFallbacks,
 		data.Kimi,
 		data.Antigravity,
 		data.XAI,

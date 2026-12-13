@@ -1,6 +1,9 @@
 package registry
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestCodexCatalogsIncludeTerraWhenRemoteCatalogLags(t *testing.T) {
 	for name, getModels := range map[string]func() []*ModelInfo{
@@ -20,7 +23,7 @@ func TestCodexCatalogsIncludeTerraWhenRemoteCatalogLags(t *testing.T) {
 	}
 	for _, model := range WithCodexBuiltins(nil) {
 		if model.ID == "gpt-6.1-terra" {
-			if model.ContextLength != 500000 || model.Thinking == nil || len(model.Thinking.Levels) != 6 {
+			if model.ContextLength != 500000 || model.Thinking == nil || len(model.Thinking.Levels) != 5 || !slices.Equal(model.Thinking.Modes, []string{"ultra"}) {
 				t.Fatalf("unexpected Terra fallback capabilities: %+v", model)
 			}
 			return
