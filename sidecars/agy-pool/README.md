@@ -4,7 +4,7 @@ A loopback HTTP sidecar on `127.0.0.1` that serves Gemini `generateContent` and 
 two warm `agy acp` processes per Google account: one for text and one for images. CLIProxyAPI's `agy-pool` executor sends each
 request here with `X-Agy-Account: <email>`, and this server sends it to that account's process.
 
-Requires Node 22.18 or newer. It has no npm dependencies.
+Requires Node 22.18 or newer and `agy` 1.5.30. It has no npm dependencies.
 
 ## Configuration
 
@@ -69,8 +69,46 @@ Add one auth file per account to the auth directory. A higher `priority` drains 
   bucket from `agy usage`.
 - `stopSequences` truncate the reply at the earliest match. `maxOutputTokens` and `temperature`
   are accepted and ignored, because ACP has no such settings.
-- Tool declarations, non-image inline data, non-text output modalities and `candidateCount`
-  above 1 return `400`.
+- Text models reject non-image inline data, non-text output modalities and `candidateCount` above 1.
+
+### Function calling
+
+Send Gemini `tools[].functionDeclarations` to either text endpoint. Each declaration takes a unique
+name, an optional description and an optional object schema in `parameters` or `parametersJsonSchema`.
+The pool accepts local JSON pointers and converts Gemini's string-encoded numeric constraints.
+Unsupported schema assertions, external references, non-function tools and requests that combine
+enabled functions with JSON output return `400`.
+
+Set `toolConfig.functionCallingConfig.mode` to choose how the pool handles a turn.
+
+| Mode | Behaviour |
+| --- | --- |
+| `AUTO` (default) or `MODE_UNSPECIFIED` | Offer all functions and accept text or calls. |
+| `NONE` | Offer no functions. Tool history and JSON output still work. |
+| `ANY` | Require at least one call and validate each call's arguments. |
+| `VALIDATED` | Accept text and validate each call's arguments. |
+
+Only `ANY` and `VALIDATED` accept `allowedFunctionNames`, a nonempty list of declared names.
+These modes buffer streamed output until validation succeeds. Invalid calls or a missing required
+call return `502`. Set `generationConfig.thinkingConfig.includeThoughts` to receive thought parts.
+Stop sequences apply only to visible text.
+
+The final candidate contains all `functionCall` parts in model order, including repeated calls.
+For SSE, read them from the final event. The caller executes each function and sends back the model
+turn followed by `functionResponse` parts on a user or function turn. The pool passes names, IDs,
+arguments and results as labeled JSON text and sends inline result images as adjacent image blocks.
+It skips historical thoughts and signatures.
+
+The pool gives each tool session a private loopback HTTP MCP route. The route records calls in
+memory and returns `OK`. It never executes caller functions. Only the session's declared names can
+receive one-time permission. The pool restores original names and removes the outer `toolSummary`
+added by `agy`. A caller's own `toolSummary` stays inside the argument object.
+
+Use dedicated account profiles. On startup the pool clears each profile's
+`.gemini/antigravity-cli/mcp` directory and makes it read-only so `agy` loads tools eagerly.
+A `PostInvocation` hook in `workspace-tools/.agents/hooks.json` ends the tool turn after one
+model invocation. Plain text, JSON repair and image sessions keep using `workspace`.
+Image models reject tool declarations with `400`.
 
 ### Images
 

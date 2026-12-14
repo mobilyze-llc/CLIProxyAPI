@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 export type PoolConfig = {
@@ -16,7 +18,17 @@ export type PoolConfig = {
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
 type Block = { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string };
-type Turn = { model: string; blocks: Block[]; json: boolean; schema?: Json; stops: string[] };
+type Tool = { name: string; description: string; inputSchema: JsonObject; wrapped: boolean };
+type ToolConfig = { mode: string; enabled: Tool[] };
+type Turn = {
+  model: string;
+  blocks: Block[];
+  json: boolean;
+  schema?: Json;
+  stops: string[];
+  includeThoughts: boolean;
+  tools: ToolConfig;
+};
 type Usage = { inputTokens: number; outputTokens: number; thoughtTokens: number; totalTokens: number };
 type PromptResult = { stopReason: string; usage: Usage };
 type ImageTurn = { prompt: string; aspectRatio: string; images: { mimeType: string; data: string }[] };
@@ -114,7 +126,8 @@ class AcpError extends Error {
   detail: string;
   constructor(error: JsonObject) {
     super(typeof error.message === 'string' ? error.message : 'agy acp error');
-    this.detail = JSON.stringify(error);
+    this.message = redact(this.message);
+    this.detail = redact(JSON.stringify(error));
   }
 }
 
@@ -199,7 +212,149 @@ function httpError(error: unknown): HttpError {
   return new HttpError(502, error instanceof Error ? error.message : String(error));
 }
 
+const redact = (text: string) => text.replace(/\/mcp\/[\da-f-]{36}/giu, '/mcp/[redacted]');
+
+let nextServer = 0;
+
+class ToolSession {
+  readonly name = 's' + ++nextServer;
+  readonly path = '/mcp/' + randomUUID();
+  readonly generation: number;
+  readonly tools = new Map<string, Tool>();
+  readonly order = new Map<string, { name: string; input?: Json }>();
+  readonly calls: { name: string; args: JsonObject }[] = [];
+  readonly mode: string;
+  sessionId?: string;
+  error?: string;
+
+  constructor(config: ToolConfig, generation: number) {
+    this.generation = generation;
+    this.mode = config.mode;
+    for (const [i, tool] of config.enabled.entries()) {
+      const prefix = 'f' + i + '_';
+      const safe = tool.name.replace(/[^A-Za-z0-9_]/gu, '_').slice(0, 64 - this.fullName(prefix).length);
+      const description = safe === tool.name ? tool.description : tool.name + ': ' + tool.description;
+      this.tools.set(prefix + safe, { ...tool, description });
+    }
+  }
+
+  fullName(name: string) {
+    return 'mcp_' + this.name + '_' + name;
+  }
+
+  params(home: string, port: number): JsonObject {
+    const url = 'http://127.0.0.1:' + port + this.path;
+    const params: JsonObject = {
+      cwd: join(home, 'workspace-tools'),
+      mcpServers: [{ type: 'http', name: this.name, url, headers: [] }],
+    };
+    const guidance = [];
+    if (this.mode === 'ANY') guidance.push('Call at least one of the provided MCP functions.');
+    if ([...this.tools.values()].some((tool) => tool.wrapped)) {
+      guidance.push(
+        'For functions with an arguments wrapper, put all caller parameters inside arguments, including any required toolSummary.',
+      );
+    }
+    if (guidance.length) params._meta = { antigravity: { systemPrompt: { append: guidance.join(' ') } } };
+    return params;
+  }
+
+  update({ sessionUpdate, toolCallId, name, rawInput, status }: JsonObject) {
+    if (typeof toolCallId !== 'string') return;
+    if (sessionUpdate === 'tool_call') {
+      for (const key of this.tools.keys()) {
+        if (this.fullName(key) === name) this.order.set(toolCallId, { name: key, input: rawInput });
+      }
+    }
+    if (status === 'failed' && this.order.has(toolCallId)) this.error ??= 'agy failed to invoke a declared function';
+  }
+
+  arguments(tool: Tool, input: JsonObject) {
+    const { toolSummary, ...plain } = input;
+    return tool.wrapped ? input.arguments : plain;
+  }
+
+  capture(params: JsonObject) {
+    const tool = typeof params.name === 'string' ? this.tools.get(params.name) : undefined;
+    const input = params.arguments === undefined ? {} : params.arguments;
+    if (!tool || !isRecord(input)) return 'invalid MCP invocation';
+    const args = this.arguments(tool, input);
+    if (!isRecord(args)) return 'expected a function arguments object';
+    if (this.mode === 'ANY' || this.mode === 'VALIDATED') {
+      const error = validate(tool.wrapped ? { arguments: args } : args, tool.inputSchema);
+      if (error) return 'invalid function arguments for ' + tool.name + ': ' + error;
+    }
+    this.calls.push({ name: tool.name, args });
+  }
+
+  parts(): JsonObject[] {
+    if (this.error) throw new HttpError(502, this.error);
+    if (this.mode === 'ANY' && !this.calls.length) throw new HttpError(502, 'agy returned no function call for ANY');
+    const remaining = [...this.calls];
+    const ordered = [];
+    for (const { name, input } of this.order.values()) {
+      const tool = this.tools.get(name);
+      if (!tool) continue;
+      let index = -1;
+      if (isRecord(input)) {
+        const args = this.arguments(tool, input);
+        index = remaining.findIndex((call) => call.name === tool.name && isDeepStrictEqual(call.args, args));
+      }
+      if (index < 0) index = remaining.findIndex((call) => call.name === tool.name);
+      if (index >= 0) ordered.push(...remaining.splice(index, 1));
+    }
+    return [...ordered, ...remaining].map((functionCall) => ({ functionCall }));
+  }
+
+  handle(body: unknown, response: ServerResponse) {
+    if (!isRecord(body) || typeof body.method !== 'string') throw new HttpError(400, 'invalid MCP request');
+    if (body.id === undefined) {
+      response.writeHead(202).end();
+      return;
+    }
+    const reply = { jsonrpc: '2.0', id: body.id };
+    const params = isRecord(body.params) ? body.params : {};
+    let result: JsonObject;
+    switch (body.method) {
+      case 'initialize':
+        result = {
+          protocolVersion: params.protocolVersion ?? '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: this.name, version: '1' },
+        };
+        break;
+      case 'ping':
+        result = {};
+        break;
+      case 'tools/list':
+        result = {
+          tools: [...this.tools].map(([name, tool]) => ({
+            name,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          })),
+        };
+        break;
+      case 'tools/call': {
+        const error = this.capture(params);
+        if (error) {
+          this.error = error;
+          send(response, 200, { ...reply, error: { code: -32602, message: redact(error) } });
+          return;
+        }
+        result = { content: [{ type: 'text', text: 'OK' }] };
+        break;
+      }
+      default:
+        send(response, 200, { ...reply, error: { code: -32601, message: 'Method not found' } });
+        return;
+    }
+    send(response, 200, { ...reply, result });
+  }
+}
+
 class Worker {
+  readonly sessions = new Map<string, ToolSession>();
   readonly email: string;
   readonly home: string;
   readonly workspace: string;
@@ -259,7 +414,7 @@ class Worker {
         if (line !== '') this.receive(child, line);
       }
     });
-    child.stderr.on('data', (chunk: Buffer) => process.stderr.write(chunk));
+    createInterface({ input: child.stderr }).on('line', (line) => console.error(redact(line)));
     child.stdin.on('error', (error) => this.fail(child, error));
     child.on('error', (error) => this.fail(child, error));
     child.on('exit', (code, signal) =>
@@ -277,6 +432,7 @@ class Worker {
 
   stop() {
     this.stopped = true;
+    this.sessions.clear();
     this.child?.kill();
   }
 
@@ -322,6 +478,7 @@ class Worker {
   }
 
   private receive(child: ChildProcessWithoutNullStreams, line: string) {
+    if (this.child !== child) return;
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -354,12 +511,19 @@ class Worker {
     if (message.method === 'session/request_permission') {
       const params = isRecord(message.params) ? message.params : {};
       const options = Array.isArray(params.options) ? params.options : [];
-      const kind = this.allowPermission(params) ? 'allow' : 'reject';
+      const session = [...this.sessions.values()].find(
+        (each) =>
+          each.generation === this.restarts && each.sessionId !== undefined && each.sessionId === params.sessionId,
+      );
+      const name = isRecord(params.toolCall) ? params.toolCall.name : undefined;
+      const allowed = session && [...session.tools.keys()].some((key) => session.fullName(key) === name);
+      const kind = allowed || this.allowPermission(params) ? 'allow' : 'reject';
       const choice =
         options.find((option) => isRecord(option) && option.kind === `${kind}_once`) ??
-        options.find(
-          (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith(kind),
-        );
+        (!allowed &&
+          options.find(
+            (option) => isRecord(option) && typeof option.kind === 'string' && option.kind.startsWith(kind),
+          ));
       reply.result = {
         outcome:
           isRecord(choice) && typeof choice.optionId === 'string'
@@ -375,6 +539,7 @@ class Worker {
   private fail(child: ChildProcessWithoutNullStreams, error: Error) {
     if (this.child !== child) return;
     this.child = undefined;
+    this.sessions.clear();
     const delay = restartDelay(this.startupFailures);
     if (!this.isReady) this.startupFailures += 1;
     this.isReady = false;
@@ -415,31 +580,122 @@ function agyModel(model: string, level: Json | undefined) {
   return family.levels.includes(chosen) ? `${model}-${chosen}` : undefined;
 }
 
-export function normalizeSchema(schema: Json): Json {
-  if (Array.isArray(schema)) return schema.map(normalizeSchema);
-  if (!isRecord(schema)) return schema;
-  const out: JsonObject = {};
-  for (const [key, value] of Object.entries(schema)) {
-    if (key === 'nullable' || key === 'propertyOrdering') continue;
-    if (key === 'type' && typeof value === 'string') out.type = value.toLowerCase();
-    else if (key === 'type' && Array.isArray(value)) {
-      out.type = value.map((each) => (typeof each === 'string' ? each.toLowerCase() : each));
-    } else if (key === 'properties' || key === '$defs' || key === 'definitions') {
-      out[key] = isRecord(value)
-        ? Object.fromEntries(Object.entries(value).map(([name, each]) => [name, normalizeSchema(each)]))
-        : value;
-    } else if (
-      ['items', 'additionalProperties', 'anyOf', 'oneOf', 'allOf', 'prefixItems', 'not'].includes(key)
-    ) {
-      out[key] = normalizeSchema(value);
-    } else out[key] = value;
+const counts = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'];
+const bounds = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'];
+const schemaMaps = ['properties', '$defs', 'definitions', 'patternProperties', 'dependentSchemas'];
+const schemaLists = ['anyOf', 'oneOf', 'allOf', 'prefixItems'];
+const subschemas = ['items', 'additionalProperties', 'not', 'propertyNames'];
+const annotations = [
+  '$schema',
+  '$comment',
+  'title',
+  'description',
+  'default',
+  'example',
+  'examples',
+  'format',
+  'deprecated',
+  'readOnly',
+  'writeOnly',
+];
+const types = ['object', 'array', 'integer', 'number', 'string', 'boolean', 'null'];
+
+function stringList(value: Json | undefined): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function checkPattern(pattern: string) {
+  try {
+    new RegExp(pattern, 'u');
+  } catch {
+    throw new HttpError(400, 'invalid schema pattern');
   }
-  if (schema.nullable === true) {
-    if (typeof out.type === 'string') out.type = [out.type, 'null'];
-    else if (Array.isArray(out.type) && !out.type.includes('null')) out.type = [...out.type, 'null'];
-    if (Array.isArray(out.enum) && !out.enum.includes(null)) out.enum = [...out.enum, null];
+}
+
+export function normalizeSchema(schema: Json, tool = false, wrapped = false): Json {
+  const refs: JsonObject[] = [];
+  const schemas = new Set<JsonObject>();
+  const visit = (node: Json): Json => {
+    if (!isRecord(node)) {
+      if (tool && typeof node !== 'boolean') throw new HttpError(400, 'invalid tool schema');
+      return node;
+    }
+    const out: JsonObject = {};
+    if (tool) schemas.add(out);
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'nullable' || key === 'propertyOrdering') continue;
+      if (key === 'type') {
+        const list = Array.isArray(value) ? value : [value];
+        const lowered = list.map((item) => (typeof item === 'string' ? item.toLowerCase() : item));
+        if (tool && (!lowered.length || lowered.some((item) => typeof item !== 'string' || !types.includes(item)))) {
+          throw new HttpError(400, 'invalid schema type');
+        }
+        out.type = Array.isArray(value) ? [...new Set(lowered)] : lowered[0];
+      } else if (schemaMaps.includes(key) && isRecord(value)) {
+        if (tool && key === 'patternProperties') Object.keys(value).forEach(checkPattern);
+        out[key] = Object.fromEntries(Object.entries(value).map(([name, each]) => [name, visit(each)]));
+      } else if (schemaLists.includes(key) && Array.isArray(value) && (!tool || value.length)) {
+        out[key] = value.map(visit);
+      } else if (subschemas.includes(key)) {
+        out[key] = visit(value);
+      } else if (counts.includes(key) || bounds.includes(key)) {
+        const number =
+          typeof value === 'string' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u.test(value)
+            ? Number(value)
+            : value;
+        if (
+          typeof number !== 'number' ||
+          !Number.isFinite(number) ||
+          (counts.includes(key) && (!Number.isSafeInteger(number) || number < 0)) ||
+          (key === 'multipleOf' && number <= 0)
+        )
+          throw new HttpError(400, 'invalid schema ' + key);
+        out[key] = number;
+      } else if (key === 'required' && stringList(value)) {
+        out.required = [...new Set(value)];
+      } else if (key === 'dependentRequired' && isRecord(value) && Object.values(value).every(stringList)) {
+        out[key] = Object.fromEntries(
+          Object.entries(value).map(([name, list]) => [name, [...new Set(list as string[])]]),
+        );
+      } else if (key === '$ref' && typeof value === 'string') {
+        refs.push(out);
+        out.$ref = value;
+      } else if (key === 'pattern' && typeof value === 'string') {
+        checkPattern(value);
+        out.pattern = value;
+      } else if (
+        !tool ||
+        annotations.includes(key) ||
+        key === 'const' ||
+        (key === 'enum' && Array.isArray(value) && value.length) ||
+        (key === 'uniqueItems' && typeof value === 'boolean')
+      ) {
+        out[key] = value;
+      } else throw new HttpError(400, 'invalid or unsupported tool schema keyword ' + key);
+    }
+    if (node.nullable === true) {
+      if (['anyOf', 'oneOf', 'allOf', '$ref', 'not', 'const'].some((key) => key in out)) {
+        const nullable = { anyOf: [out, { type: 'null' }] };
+        if (tool) schemas.add(nullable);
+        return nullable;
+      }
+      if (typeof out.type === 'string' && out.type !== 'null') out.type = [out.type, 'null'];
+      else if (Array.isArray(out.type) && !out.type.includes('null')) out.type = [...out.type, 'null'];
+      if (Array.isArray(out.enum) && !out.enum.includes(null)) out.enum = [...out.enum, null];
+    }
+    return out;
+  };
+  const normalized = visit(schema);
+  if (tool) {
+    for (const node of refs) {
+      const ref = String(node.$ref);
+      const target = resolveRef(normalized, ref);
+      if (typeof target !== 'boolean' && (!isRecord(target) || !schemas.has(target)))
+        throw new HttpError(400, 'invalid local schema $ref');
+      if (wrapped) node.$ref = '#/properties/arguments' + ref.slice(1);
+    }
   }
-  return out;
+  return normalized;
 }
 
 function matchesType(value: Json, type: Json) {
@@ -463,53 +719,65 @@ function matchesType(value: Json, type: Json) {
   }
 }
 
-const same = (left: Json | undefined, right: Json) => JSON.stringify(left) === JSON.stringify(right);
-
 function resolveRef(root: Json, ref: string): Json | undefined {
-  if (!ref.startsWith('#')) return undefined;
+  if (ref === '#') return root;
+  if (!ref.startsWith('#/')) return undefined;
   let node: Json | undefined = root;
-  for (const part of ref.slice(1).split('/').filter(Boolean)) {
-    const key = decodeURIComponent(part).replaceAll('~1', '/').replaceAll('~0', '~');
-    node = isRecord(node) ? node[key] : Array.isArray(node) ? node[Number(key)] : undefined;
+  try {
+    for (const part of decodeURIComponent(ref.slice(2)).split('/')) {
+      const key = part.replaceAll('~1', '/').replaceAll('~0', '~');
+      if ((!isRecord(node) && !Array.isArray(node)) || !Object.hasOwn(node, key)) return undefined;
+      node = Array.isArray(node) ? node[Number(key)] : node[key];
+    }
+  } catch {
+    return undefined;
   }
   return node;
 }
 
-export function validate(value: Json, schema: Json, root: Json = schema, path = '$'): string | undefined {
-  if (schema === false) return `${path} is not allowed`;
+export function validate(
+  value: Json,
+  schema: Json,
+  root: Json = schema,
+  path = '$',
+  ancestors: Json[] = [],
+): string | undefined {
+  if (schema === false) return path + ' is not allowed';
   if (!isRecord(schema)) return undefined;
+  if (ancestors.includes(schema)) return path + ' has a circular schema reference';
+  const check = (child: Json) => validate(value, child, root, path, [...ancestors, schema]);
   if (typeof schema.$ref === 'string') {
     const target = resolveRef(root, schema.$ref);
-    if (target === undefined) return `${path} uses an unresolvable $ref ${schema.$ref}`;
-    const error = validate(value, target, root, path);
+    if (target === undefined) return path + ' uses an unresolvable $ref ' + schema.$ref;
+    const error = check(target);
     if (error !== undefined) return error;
   }
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     if (!types.some((type) => matchesType(value, type))) return `${path} must be ${types.join(' or ')}`;
   }
-  if (Array.isArray(schema.enum) && !schema.enum.some((each) => same(each, value))) {
+  if (Array.isArray(schema.enum) && !schema.enum.some((each) => isDeepStrictEqual(each, value))) {
     return `${path} must be one of ${JSON.stringify(schema.enum)}`;
   }
-  if ('const' in schema && !same(schema.const, value)) return `${path} must be ${JSON.stringify(schema.const)}`;
+  if ('const' in schema && !isDeepStrictEqual(schema.const, value))
+    return `${path} must be ${JSON.stringify(schema.const)}`;
   for (const each of Array.isArray(schema.allOf) ? schema.allOf : []) {
-    const error = validate(value, each, root, path);
+    const error = check(each);
     if (error !== undefined) return error;
   }
-  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((each) => validate(value, each, root, path) === undefined)) {
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((each) => check(each) === undefined)) {
     return `${path} matches no anyOf branch`;
   }
-  if (
-    Array.isArray(schema.oneOf) &&
-    schema.oneOf.filter((each) => validate(value, each, root, path) === undefined).length !== 1
-  ) {
+  if (Array.isArray(schema.oneOf) && schema.oneOf.filter((each) => check(each) === undefined).length !== 1) {
     return `${path} must match exactly one oneOf branch`;
   }
+  if (schema.not !== undefined && check(schema.not) === undefined) return path + ' matches a forbidden schema';
   if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+    const length = schema.minLength !== undefined || schema.maxLength !== undefined ? [...value].length : 0;
+    if (typeof schema.minLength === 'number' && length < schema.minLength) {
       return `${path} must be at least ${schema.minLength} characters`;
     }
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+    if (typeof schema.maxLength === 'number' && length > schema.maxLength) {
       return `${path} must be at most ${schema.maxLength} characters`;
     }
     if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern, 'u').test(value)) {
@@ -517,6 +785,14 @@ export function validate(value: Json, schema: Json, root: Json = schema, path = 
     }
   }
   if (typeof value === 'number') {
+    if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) return path + ' is too small';
+    if (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum) return path + ' is too large';
+    if (typeof schema.multipleOf === 'number') {
+      const quotient = value / schema.multipleOf;
+      if (Math.abs(quotient - Math.round(quotient)) > Number.EPSILON * Math.abs(quotient)) {
+        return path + ' must be a multiple of ' + schema.multipleOf;
+      }
+    }
     if (typeof schema.minimum === 'number' && value < schema.minimum) return `${path} must be >= ${schema.minimum}`;
     if (typeof schema.maximum === 'number' && value > schema.maximum) return `${path} must be <= ${schema.maximum}`;
   }
@@ -527,6 +803,12 @@ export function validate(value: Json, schema: Json, root: Json = schema, path = 
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
       return `${path} must have at most ${schema.maxItems} items`;
     }
+    if (
+      schema.uniqueItems === true &&
+      value.some((item, i) => value.slice(0, i).some((other) => isDeepStrictEqual(item, other)))
+    ) {
+      return path + ' must contain unique items';
+    }
     const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
     for (const [index, item] of value.entries()) {
       const itemSchema = index < prefixItems.length ? prefixItems[index] : schema.items;
@@ -536,17 +818,39 @@ export function validate(value: Json, schema: Json, root: Json = schema, path = 
     }
   }
   if (isRecord(value)) {
-    for (const key of Array.isArray(schema.required) ? schema.required : []) {
-      if (typeof key === 'string' && !(key in value)) return `${path}.${key} is required`;
+    const size = Object.keys(value).length;
+    if (typeof schema.minProperties === 'number' && size < schema.minProperties)
+      return path + ' has too few properties';
+    if (typeof schema.maxProperties === 'number' && size > schema.maxProperties)
+      return path + ' has too many properties';
+    const required = Array.isArray(schema.required) ? [...schema.required] : [];
+    if (isRecord(schema.dependentRequired)) {
+      for (const [key, list] of Object.entries(schema.dependentRequired)) {
+        if (Object.hasOwn(value, key) && Array.isArray(list)) required.push(...list);
+      }
+    }
+    for (const key of required) {
+      if (typeof key === 'string' && !Object.hasOwn(value, key)) return path + '.' + key + ' is required';
+    }
+    if (isRecord(schema.dependentSchemas)) {
+      for (const [key, child] of Object.entries(schema.dependentSchemas)) {
+        if (!Object.hasOwn(value, key)) continue;
+        const error = check(child);
+        if (error) return error;
+      }
     }
     const properties = isRecord(schema.properties) ? schema.properties : {};
+    const patterns = isRecord(schema.patternProperties) ? Object.entries(schema.patternProperties) : [];
     for (const [key, item] of Object.entries(value)) {
-      const property = properties[key];
-      if (property !== undefined) {
-        const error = validate(item, property, root, `${path}.${key}`);
-        if (error !== undefined) return error;
-      } else if (schema.additionalProperties !== undefined) {
-        const error = validate(item, schema.additionalProperties, root, `${path}.${key}`);
+      if (schema.propertyNames !== undefined) {
+        const error = validate(key, schema.propertyNames, root, path);
+        if (error) return error;
+      }
+      const applicable = patterns.filter(([pattern]) => new RegExp(pattern, 'u').test(key)).map(([, child]) => child);
+      if (Object.hasOwn(properties, key)) applicable.push(properties[key]);
+      if (!applicable.length && schema.additionalProperties !== undefined) applicable.push(schema.additionalProperties);
+      for (const child of applicable) {
+        const error = validate(item, child, root, path + '.' + key);
         if (error !== undefined) return error;
       }
     }
@@ -570,11 +874,100 @@ function partsOf(content: Json | undefined): Json[] {
   return isRecord(content) && Array.isArray(content.parts) ? content.parts : [];
 }
 
+function toolDeclaration(declaration: JsonObject, name: string): Tool {
+  const keys = ['parameters', 'parametersJsonSchema', 'parameters_json_schema'].filter((key) => key in declaration);
+  if (keys.length > 1) throw new HttpError(400, 'specify only one parameter schema');
+  const raw: Json = keys.length ? declaration[keys[0]] : { properties: {} };
+  if (
+    !isRecord(raw) ||
+    (raw.type !== undefined && (typeof raw.type !== 'string' || raw.type.toLowerCase() !== 'object'))
+  ) {
+    throw new HttpError(400, 'tool parameters must describe an object');
+  }
+  const wrapped =
+    (isRecord(raw.properties) && Object.hasOwn(raw.properties, 'toolSummary')) ||
+    (Array.isArray(raw.required) && raw.required.includes('toolSummary')) ||
+    (raw.additionalProperties !== undefined && raw.additionalProperties !== true) ||
+    [
+      '$ref',
+      'anyOf',
+      'oneOf',
+      'allOf',
+      'not',
+      'minProperties',
+      'maxProperties',
+      'propertyNames',
+      'patternProperties',
+      'dependentRequired',
+      'dependentSchemas',
+      'const',
+      'enum',
+    ].some((key) => key in raw);
+  const schema = normalizeSchema({ type: 'object', ...raw, nullable: false }, true, wrapped) as JsonObject;
+  const inputSchema = wrapped
+    ? { type: 'object', properties: { arguments: schema }, required: ['arguments'], additionalProperties: false }
+    : schema;
+  const description = typeof declaration.description === 'string' ? declaration.description : '';
+  return { name, description, inputSchema, wrapped };
+}
+
+function toolConfig(body: JsonObject): ToolConfig {
+  const declarations = new Map<string, Tool>();
+  if (body.tools !== undefined && !Array.isArray(body.tools)) throw new HttpError(400, 'tools must be an array');
+  for (const group of body.tools ?? []) {
+    if (!isRecord(group) || Object.keys(group).length !== 1)
+      throw new HttpError(400, 'expected only functionDeclarations');
+    const items = field(group, 'functionDeclarations');
+    if (!Array.isArray(items)) throw new HttpError(400, 'expected functionDeclarations');
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.name !== 'string' || !item.name.trim() || declarations.has(item.name)) {
+        throw new HttpError(400, 'function names must be non-empty and unique');
+      }
+      declarations.set(item.name, toolDeclaration(item, item.name));
+    }
+  }
+  const config = field(body, 'toolConfig') ?? {};
+  if (!isRecord(config)) throw new HttpError(400, 'invalid toolConfig');
+  const calling = field(config, 'functionCallingConfig') ?? {};
+  if (!isRecord(calling)) throw new HttpError(400, 'invalid functionCallingConfig');
+  const mode = calling.mode === undefined || calling.mode === 'MODE_UNSPECIFIED' ? 'AUTO' : calling.mode;
+  if (typeof mode !== 'string' || !['AUTO', 'NONE', 'ANY', 'VALIDATED'].includes(mode)) {
+    throw new HttpError(400, 'invalid function calling mode');
+  }
+  const allowed = 'allowedFunctionNames' in calling ? calling.allowedFunctionNames : calling.allowed_function_names;
+  if (
+    allowed !== undefined &&
+    ((mode !== 'ANY' && mode !== 'VALIDATED') ||
+      !stringList(allowed) ||
+      !allowed.length ||
+      allowed.some((name) => !declarations.has(name)))
+  ) {
+    throw new HttpError(400, 'invalid allowedFunctionNames');
+  }
+  const enabled =
+    mode === 'NONE' ? [] : [...declarations.values()].filter(({ name }) => !allowed || allowed.includes(name));
+  if (mode === 'ANY' && !enabled.length) throw new HttpError(400, 'ANY requires an eligible function');
+  return { mode, enabled };
+}
+
+function imageBlock(part: Json): Block {
+  const inline = isRecord(part) ? field(part, 'inlineData') : undefined;
+  const mimeType = isRecord(inline) ? field(inline, 'mimeType') : undefined;
+  if (
+    (isRecord(part) && field(part, 'fileData') !== undefined) ||
+    !isRecord(inline) ||
+    typeof mimeType !== 'string' ||
+    !mimeType.startsWith('image/') ||
+    typeof inline.data !== 'string'
+  ) {
+    throw new HttpError(400, 'agy-pool accepts only base64 image inline data');
+  }
+  return { type: 'image', mimeType, data: inline.data };
+}
+
 export function translate(body: unknown, urlModel: string): Turn {
   if (!isRecord(body)) throw new HttpError(400, 'the request body is not a JSON object');
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
-    throw new HttpError(400, 'agy-pool does not support tool declarations');
-  }
+  const tools = toolConfig(body);
   const generationConfig = field(body, 'generationConfig');
   const config = isRecord(generationConfig) ? generationConfig : {};
   const modalities = field(config, 'responseModalities');
@@ -603,27 +996,63 @@ export function translate(body: unknown, urlModel: string): Turn {
   if (contents.length === 0) throw new HttpError(400, 'the request has no contents');
   for (const content of contents) {
     const role = isRecord(content) && typeof content.role === 'string' ? content.role : 'user';
-    if (role !== 'user' && role !== 'model') throw new HttpError(400, `agy-pool does not support role ${role}`);
-    if (contents.length > 1) blocks.push({ type: 'text', text: role === 'model' ? 'Assistant:' : 'User:' });
-    for (const part of partsOf(content)) {
+    if (!['user', 'model', 'function'].includes(role)) throw new HttpError(400, 'invalid content role');
+    if (contents.length > 1)
+      blocks.push({
+        type: 'text',
+        text: role === 'model' ? 'Assistant:' : role === 'function' ? 'Function:' : 'User:',
+      });
+    const parts = partsOf(content);
+    if (role === 'function' && !parts.length) throw new HttpError(400, 'expected functionResponse');
+    for (const part of parts) {
       if (!isRecord(part)) throw new HttpError(400, 'a content part is not an object');
-      const inline = field(part, 'inlineData');
-      if (typeof part.text === 'string') {
-        if (part.thought !== true) blocks.push({ type: 'text', text: part.text });
-      } else if (isRecord(inline)) {
-        const mimeType = field(inline, 'mimeType');
-        if (typeof mimeType !== 'string' || !mimeType.startsWith('image/') || typeof inline.data !== 'string') {
-          throw new HttpError(400, 'agy-pool accepts only base64 image inline data');
+      if (
+        part.thought === true ||
+        (field(part, 'thoughtSignature') !== undefined &&
+          Object.keys(part).every((key) => key === 'thoughtSignature' || key === 'thought_signature'))
+      )
+        continue;
+      const call = field(part, 'functionCall');
+      const reply = field(part, 'functionResponse');
+      if (call !== undefined || reply !== undefined) {
+        const item = call ?? reply;
+        if (
+          !isRecord(item) ||
+          typeof item.name !== 'string' ||
+          !item.name ||
+          (item.id !== undefined && typeof item.id !== 'string')
+        ) {
+          throw new HttpError(400, 'invalid function history');
         }
-        blocks.push({ type: 'image', mimeType, data: inline.data });
-      } else {
-        throw new HttpError(400, `agy-pool does not support part ${Object.keys(part).join(', ')}`);
-      }
+        const { name, id } = item;
+        if (call !== undefined) {
+          if (role !== 'model' || reply !== undefined || (item.args !== undefined && !isRecord(item.args))) {
+            throw new HttpError(400, 'expected a model functionCall');
+          }
+          blocks.push({ type: 'text', text: 'functionCall: ' + JSON.stringify({ name, id, args: item.args ?? {} }) });
+        } else {
+          if (
+            role === 'model' ||
+            !isRecord(item.response) ||
+            (item.parts !== undefined && !Array.isArray(item.parts))
+          ) {
+            throw new HttpError(400, 'expected a user or function functionResponse');
+          }
+          blocks.push({
+            type: 'text',
+            text: 'functionResponse: ' + JSON.stringify({ name, id, response: item.response }),
+          });
+          for (const image of item.parts ?? []) blocks.push(imageBlock(image));
+        }
+      } else if (role === 'function') throw new HttpError(400, 'expected functionResponse');
+      else if (typeof part.text === 'string') blocks.push({ type: 'text', text: part.text });
+      else blocks.push(imageBlock(part));
     }
   }
   const rawSchema = field(config, 'responseJsonSchema') ?? field(config, 'responseSchema');
   const schema = rawSchema === undefined ? undefined : normalizeSchema(rawSchema);
   const json = schema !== undefined || field(config, 'responseMimeType') === 'application/json';
+  if (json && tools.enabled.length) throw new HttpError(400, 'cannot combine functions and JSON output');
   if (json) {
     blocks.push({
       type: 'text',
@@ -633,7 +1062,8 @@ export function translate(body: unknown, urlModel: string): Turn {
           : `Reply with only one JSON value and no other text. It must validate against this JSON Schema:\n${JSON.stringify(schema)}`,
     });
   }
-  return { model, blocks, json, schema, stops };
+  const includeThoughts = isRecord(thinkingConfig) && field(thinkingConfig, 'includeThoughts') === true;
+  return { model, blocks, json, schema, stops, includeThoughts, tools };
 }
 
 export function snapAspectRatio(value: Json | undefined): string {
@@ -653,7 +1083,7 @@ export function snapAspectRatio(value: Json | undefined): string {
 
 export function translateImage(body: unknown): ImageTurn {
   if (!isRecord(body)) throw new HttpError(400, 'the request body is not a JSON object');
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
+  if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 0)) {
     throw new HttpError(400, 'agy-pool does not support tool declarations');
   }
   const generationConfig = field(body, 'generationConfig');
@@ -756,9 +1186,9 @@ const finishReasons: Record<string, string> = {
   refusal: 'SAFETY',
 };
 
-function geminiResponse(model: string, text: string | undefined, result?: PromptResult): JsonObject {
+function geminiResponse(model: string, parts: Json[], result?: PromptResult): JsonObject {
   const candidate: JsonObject = {
-    content: { role: 'model', parts: text === undefined ? [] : [{ text }] },
+    content: { role: 'model', parts },
     index: 0,
   };
   const out: JsonObject = { candidates: [candidate], modelVersion: model };
@@ -777,7 +1207,7 @@ function geminiResponse(model: string, text: string | undefined, result?: Prompt
 
 function imageResponse(model: string, parts: Json[], finishReason: string, result: PromptResult): JsonObject {
   return {
-    ...geminiResponse(model, undefined, result),
+    ...geminiResponse(model, [], result),
     candidates: [{ content: { role: 'model', parts }, index: 0, finishReason }],
   };
 }
@@ -793,7 +1223,8 @@ const statusNames: Record<number, string> = {
 
 function send(response: ServerResponse, status: number, body: object, headers: Record<string, string> = {}) {
   response.writeHead(status, { 'content-type': 'application/json', ...headers });
-  response.end(JSON.stringify(body));
+  const json = JSON.stringify(body);
+  response.end(status >= 400 ? redact(json) : json);
 }
 
 function sendError(response: ServerResponse, error: HttpError) {
@@ -847,23 +1278,35 @@ async function generate(
   stream: boolean,
   usage: () => Promise<RawAccountUsage>,
   now: () => number,
+  port: number,
 ) {
   const body = await readJson(request);
   const turn = imageModelIds.includes(urlModel) ? translateImage(body) : translate(body, urlModel);
   let sessionId: string | undefined;
+  let tools: ToolSession | undefined;
+  const revoke = () => {
+    if (tools) worker.sessions.delete(tools.path);
+  };
   let cancelled = response.destroyed;
   response.on('close', () => {
     if (response.writableFinished) return;
     cancelled = true;
+    revoke();
     if (sessionId !== undefined) worker.notify('session/cancel', { sessionId });
   });
   await worker.ready;
   if (cancelled) return;
   try {
-    const session = await worker.call('session/new', { cwd: worker.workspace, mcpServers: [] });
+    if ('tools' in turn && turn.tools.enabled.length) {
+      tools = new ToolSession(turn.tools, worker.restarts);
+      worker.sessions.set(tools.path, tools);
+    }
+    const params = tools?.params(worker.home, port) ?? { cwd: worker.workspace, mcpServers: [] };
+    const session = await worker.call('session/new', params);
     const id = isRecord(session) ? session.sessionId : undefined;
     if (typeof id !== 'string' || !sessionIdPattern.test(id)) throw new Error('agy acp returned no session ID');
     sessionId = id;
+    if (tools) tools.sessionId = id;
     if (cancelled) return;
     const modelId = 'aspectRatio' in turn ? imageOrchestratorModel : turn.model;
     await worker.call('session/set_model', { sessionId, modelId });
@@ -871,16 +1314,20 @@ async function generate(
     if ('aspectRatio' in turn) {
       await generateImage(worker, response, sessionId, turn, urlModel, stream, () => cancelled, usage, now);
     } else if (turn.json) await structured(worker, response, sessionId, turn, stream, () => cancelled, usage, now);
-    else await plain(worker, response, sessionId, turn, stream, () => cancelled, usage, now);
+    else await plain(worker, response, sessionId, turn, stream, () => cancelled, usage, now, tools);
   } catch (error) {
     if (cancelled) return;
     if (!response.headersSent) sendError(response, httpError(error));
     else response.destroy(error instanceof Error ? error : new Error(String(error)));
   } finally {
+    revoke();
     if (sessionId !== undefined) {
       const closed = sessionId;
-      worker
-        .call('session/close', { sessionId: closed })
+      const close =
+        worker.isReady && (!tools || worker.restarts === tools.generation)
+          ? worker.call('session/close', { sessionId: closed })
+          : Promise.resolve();
+      close
         .catch((error: unknown) => console.error(`session/close ${closed} failed`, error))
         .finally(() => forget(worker.home, closed).catch((error: unknown) => console.error(error)));
     }
@@ -897,7 +1344,9 @@ async function promptText(
   onChunk: (chunk: string) => void,
   usage: () => Promise<RawAccountUsage>,
   now: () => number,
+  onUpdate: (update: JsonObject) => void,
 ) {
+  let failure: string | undefined;
   let held = '';
   let released = false;
   let quota: { message: string; text: string } | undefined;
@@ -906,7 +1355,7 @@ async function promptText(
     sessionId,
     blocks,
     (chunk) => {
-      if (quota !== undefined) return;
+      if (quota !== undefined || failure !== undefined) return;
       if (released) {
         onChunk(chunk);
         return;
@@ -920,10 +1369,17 @@ async function promptText(
     },
     (update) => {
       const { sessionUpdate, ...rest } = update;
-      if (sessionUpdate !== 'error') return;
+      if (sessionUpdate !== 'error') {
+        if (!quota && !failure) onUpdate(update);
+        return;
+      }
       const said = stringLeaves(rest).join('\n');
       const text = `${said}\n${JSON.stringify(rest)}`;
-      if (quota !== undefined || !quotaPattern.test(text)) return;
+      if (!quotaPattern.test(text)) {
+        failure = said.trim() || 'agy session error';
+        return;
+      }
+      if (quota !== undefined) return;
       quota = { message: said.trim() || 'agy hit a quota limit', text };
       for (const failure of quotaFailures(rest)) failures.set(JSON.stringify(failure), failure);
     },
@@ -943,6 +1399,10 @@ async function promptText(
     const exhausted = retry === undefined ? await exhaustedGemini(usage, now()) : undefined;
     throw new HttpError(429, quota.message, retry ?? exhausted?.retry, [...failures.values()]);
   }
+  if (failure) throw new HttpError(502, failure);
+  if (unmetered(result.usage) && /^⚠\s*agent executor error:/iu.test(held.trimStart())) {
+    throw new HttpError(502, held.trim());
+  }
   return { result, rest: released ? '' : held };
 }
 
@@ -955,38 +1415,65 @@ async function plain(
   cancelled: () => boolean,
   usage: () => Promise<RawAccountUsage>,
   now: () => number,
+  tools?: ToolSession,
 ) {
   let text = '';
   const filter = new StopFilter(turn.stops);
-  const emit = (piece: string) => {
-    if (piece === '') return;
-    text += piece;
-    if (!stream || cancelled()) return;
+  const thoughts: JsonObject[] = [];
+  const buffered = tools?.mode === 'ANY' || tools?.mode === 'VALIDATED';
+  const write = (parts: JsonObject[], result?: PromptResult) => {
     if (!response.headersSent) response.writeHead(200, { 'content-type': 'text/event-stream' });
-    response.write(sse(geminiResponse(turn.model, piece)));
+    response.write(sse(geminiResponse(turn.model, parts, result)));
+  };
+  const emit = (piece: string) => {
+    if (piece === '' || cancelled()) return;
+    if (!stream || buffered) text += piece;
+    else write([...thoughts.splice(0), { text: piece }]);
   };
   const { result, rest } = await promptText(
     worker,
     sessionId,
     turn.blocks,
     (chunk) => {
-      const wasStopped = filter.stopped;
+      if (filter.stopped) return;
       emit(filter.push(chunk));
-      if (!wasStopped && filter.stopped) worker.notify('session/cancel', { sessionId });
+      if (filter.stopped) {
+        if (tools) worker.sessions.delete(tools.path);
+        worker.notify('session/cancel', { sessionId });
+      }
     },
     usage,
     now,
+    (update) => {
+      if (filter.stopped || cancelled()) return;
+      const { sessionUpdate, content } = update;
+      if (
+        sessionUpdate === 'agent_thought_chunk' &&
+        turn.includeThoughts &&
+        isRecord(content) &&
+        typeof content.text === 'string'
+      ) {
+        const part = { thought: true, text: content.text };
+        if (stream && response.headersSent) write([part]);
+        else thoughts.push(part);
+      }
+      tools?.update(update);
+    },
   );
   emit(filter.push(rest));
   emit(filter.flush());
   if (filter.stopped) result.stopReason = 'end_turn';
   if (cancelled()) return;
+  const calls = filter.stopped ? [] : tools?.parts() ?? [];
+  const parts = [...thoughts];
+  if (text || (!stream && !calls.length && !parts.length)) parts.push({ text });
   if (!stream) {
-    send(response, 200, geminiResponse(turn.model, text, result));
+    send(response, 200, geminiResponse(turn.model, [...parts, ...calls], result));
     return;
   }
-  if (!response.headersSent) response.writeHead(200, { 'content-type': 'text/event-stream' });
-  response.end(sse(geminiResponse(turn.model, undefined, result)));
+  if (parts.length) write(parts);
+  write(calls, result);
+  response.end();
 }
 
 async function structured(
@@ -999,6 +1486,7 @@ async function structured(
   usage: () => Promise<RawAccountUsage>,
   now: () => number,
 ) {
+  const thoughts: JsonObject[] = [];
   const ask = async (blocks: Block[]) => {
     let text = '';
     const { result, rest } = await promptText(
@@ -1010,6 +1498,16 @@ async function structured(
       },
       usage,
       now,
+      ({ sessionUpdate, content }) => {
+        if (
+          turn.includeThoughts &&
+          sessionUpdate === 'agent_thought_chunk' &&
+          isRecord(content) &&
+          typeof content.text === 'string'
+        ) {
+          thoughts.push({ thought: true, text: content.text });
+        }
+      },
     );
     return { result, verdict: checkReply(applyStops(text + rest, turn.stops), turn.schema) };
   };
@@ -1035,8 +1533,9 @@ async function structured(
     };
   }
   if (cancelled()) return;
-  if ('error' in verdict) throw new HttpError(422, `the reply failed the response schema after one repair: ${verdict.error}`);
-  const body = geminiResponse(turn.model, JSON.stringify(verdict.value), result);
+  if ('error' in verdict)
+    throw new HttpError(422, `the reply failed the response schema after one repair: ${verdict.error}`);
+  const body = geminiResponse(turn.model, [...thoughts, { text: JSON.stringify(verdict.value) }], result);
   if (!stream) {
     send(response, 200, body);
     return;
@@ -1417,6 +1916,15 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     await mkdir(agents, { recursive: true });
     await mkdir(join(home, 'workspace'), { recursive: true });
     await rm(join(home, 'workspace', '.agy-pool-inputs'), { recursive: true, force: true });
+    const hooks = join(home, 'workspace-tools', '.agents');
+    await mkdir(hooks, { recursive: true });
+    const command = `printf '{"terminationBehavior":"terminate"}'`;
+    await writeFile(join(hooks, 'hooks.json'), JSON.stringify({ stop: { PostInvocation: [{ type: 'command', command }] } }));
+    const mcp = join(home, '.gemini', 'antigravity-cli', 'mcp');
+    await mkdir(mcp, { recursive: true });
+    await chmod(mcp, 0o700);
+    for (const entry of await readdir(mcp)) await rm(join(mcp, entry), { recursive: true, force: true });
+    await chmod(mcp, 0o555);
     await writeFile(join(agents, 'wandermuse.md'), agentDefinition);
     await writeFile(join(agents, 'wandermuse-image.md'), imageAgentDefinition);
     const worker = new Worker(config.bin, email, home, 'wandermuse');
@@ -1445,6 +1953,18 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? '/', 'http://agy-pool');
+    if (url.pathname.startsWith('/mcp/')) {
+      for (const worker of workers.values()) {
+        const session = worker.sessions.get(url.pathname);
+        if (!session) continue;
+        if (request.method !== 'POST') throw new HttpError(405, 'MCP requires POST');
+        const body = await readJson(request);
+        if (worker.sessions.get(url.pathname) !== session || worker.restarts !== session.generation) break;
+        session.handle(body, response);
+        return;
+      }
+      throw new HttpError(404, 'unknown MCP session');
+    }
     if (request.method === 'GET' && url.pathname === '/health') {
       const accounts = [...workers].map(([account, worker]) => ({
         email: worker.email,
@@ -1473,9 +1993,10 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     const worker = (imageModelIds.includes(model) ? imageWorkers : workers).get(account);
     if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
     const stream = action[2] === 'streamGenerateContent';
-    await generate(worker, request, response, model, stream, () => usage(account, worker), now);
+    await generate(worker, request, response, model, stream, () => usage(account, worker), now, listenPort);
   };
 
+  let listenPort = config.port;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => {
       if (!response.headersSent) sendError(response, httpError(error));
@@ -1483,8 +2004,9 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     });
   });
   await new Promise<void>((resolve) => server.listen(config.port, '127.0.0.1', resolve));
+  listenPort = (server.address() as AddressInfo).port;
   return {
-    port: (server.address() as AddressInfo).port,
+    port: listenPort,
     workers,
     imageWorkers,
     async close() {
