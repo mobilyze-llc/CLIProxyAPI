@@ -198,6 +198,7 @@ async function mcp(server, method, params = {}) {
   if (response.status === 202 && id === undefined) return;
   if (!response.ok) throw new Error('MCP HTTP ' + response.status);
   const reply = await response.json();
+  if (reply.error) appendFileSync(log, JSON.stringify({ mcpError: reply.error }) + '\n');
   if (reply.id !== id || reply.error) throw new Error(reply.error?.message ?? 'wrong MCP id');
   return reply.result;
 }

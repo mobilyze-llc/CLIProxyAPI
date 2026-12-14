@@ -85,6 +85,7 @@ type Logged = {
   pid: number;
   id?: unknown;
   method?: string;
+  mcpError?: { code?: number; message?: string };
   tools?: { name: string; description: string; inputSchema: Record<string, any> }[];
   params?: { cwd?: string; mcpServers?: object[]; sessionId?: string; modelId?: string; prompt?: { text?: string }[] };
   result?: { outcome?: { optionId?: string } };
@@ -1708,9 +1709,16 @@ test('returns 502 with the validation error when a quota-named function gets inv
       parameters: { type: 'OBJECT', properties: { Path: { type: 'STRING' } }, required: ['Path'] },
     },
   ];
-  const response = await generate(toolRequest({ calls: [[0, { Path: 1 }]] }, declarations, 'VALIDATED'));
-  assert.equal(response.status, 502);
-  assert.match((await response.json()).error.message, /^invalid function arguments for check_quota: /u);
+  for (const mode of ['ANY', 'VALIDATED']) {
+    const since = (await logged()).length;
+    const response = await generate(toolRequest({ calls: [[0, { Path: 12345 }]] }, declarations, mode));
+    const entries = (await logged()).slice(since);
+    const mcpError = entries.find((entry) => entry.mcpError)?.mcpError;
+    assert.deepEqual(mcpError, { code: -32602, message: 'invalid tool arguments' });
+    assert.doesNotMatch(JSON.stringify(mcpError), /check_quota|12345/u);
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error.message, /^invalid function arguments for check_quota: /u);
+  }
 });
 
 test('holds thoughts for quota and executor errors, redacts routes and does not stop on thoughts', async () => {
