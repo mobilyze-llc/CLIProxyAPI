@@ -591,6 +591,7 @@ const annotations = [
   'title',
   'description',
   'default',
+  'example',
   'examples',
   'format',
   'deprecated',
@@ -1277,6 +1278,7 @@ async function generate(
   stream: boolean,
   usage: () => Promise<RawAccountUsage>,
   now: () => number,
+  port: number,
 ) {
   const body = await readJson(request);
   const turn = imageModelIds.includes(urlModel) ? translateImage(body) : translate(body, urlModel);
@@ -1299,7 +1301,7 @@ async function generate(
       tools = new ToolSession(turn.tools, worker.restarts);
       worker.sessions.set(tools.path, tools);
     }
-    const params = tools?.params(worker.home, request.socket.localPort!) ?? { cwd: worker.workspace, mcpServers: [] };
+    const params = tools?.params(worker.home, port) ?? { cwd: worker.workspace, mcpServers: [] };
     const session = await worker.call('session/new', params);
     const id = isRecord(session) ? session.sessionId : undefined;
     if (typeof id !== 'string' || !sessionIdPattern.test(id)) throw new Error('agy acp returned no session ID');
@@ -1462,7 +1464,7 @@ async function plain(
   emit(filter.flush());
   if (filter.stopped) result.stopReason = 'end_turn';
   if (cancelled()) return;
-  const calls = tools?.parts() ?? [];
+  const calls = filter.stopped ? [] : tools?.parts() ?? [];
   const parts = [...thoughts];
   if (text || (!stream && !calls.length && !parts.length)) parts.push({ text });
   if (!stream) {
@@ -1991,9 +1993,10 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     const worker = (imageModelIds.includes(model) ? imageWorkers : workers).get(account);
     if (worker === undefined) throw new HttpError(503, `agy-pool has no account ${account}`);
     const stream = action[2] === 'streamGenerateContent';
-    await generate(worker, request, response, model, stream, () => usage(account, worker), now);
+    await generate(worker, request, response, model, stream, () => usage(account, worker), now, listenPort);
   };
 
+  let listenPort = config.port;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => {
       if (!response.headersSent) sendError(response, httpError(error));
@@ -2001,8 +2004,9 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     });
   });
   await new Promise<void>((resolve) => server.listen(config.port, '127.0.0.1', resolve));
+  listenPort = (server.address() as AddressInfo).port;
   return {
-    port: (server.address() as AddressInfo).port,
+    port: listenPort,
     workers,
     imageWorkers,
     async close() {

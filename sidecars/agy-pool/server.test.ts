@@ -1803,3 +1803,30 @@ test('clears a read-only MCP cache, revokes routes on worker exit and pool close
   }
   assert.equal(worker.sessions.size, 0);
 });
+
+test('accepts singular example schema annotations and stops cleanly on stopSequences in ANY mode', async () => {
+  const withExample = {
+    ...toolRequest(
+      { text: 'okSTOPtail', calls: [[0, { Path: '/a' }]] },
+      [
+        {
+          name: 'read_file',
+          description: 'Read a file.',
+          parameters: {
+            type: 'OBJECT',
+            properties: { Path: { type: 'STRING', example: '/tmp/a.txt' } },
+            required: ['Path'],
+          },
+        },
+      ],
+      'ANY',
+      ['read_file'],
+    ),
+    generationConfig: { stopSequences: ['STOP'] },
+  };
+  const response = await generate(withExample, false);
+  assert.equal(response.status, 200);
+  const candidate = (await response.json()).candidates[0];
+  assert.deepEqual(candidate.content.parts, [{ text: 'ok' }]);
+  assert.equal(candidate.finishReason, 'STOP');
+});
