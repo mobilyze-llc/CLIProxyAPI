@@ -15,12 +15,12 @@ func (m *Manager) antigravityOAuthDisabled() bool {
 	return cfg != nil && cfg.AgyPool.DisableAntigravityOAuth
 }
 
-func isAntigravityAuth(auth *Auth) bool {
+func isAntigravityProviderAuth(auth *Auth) bool {
 	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")
 }
 
 func (m *Manager) refusesAuth(auth *Auth) bool {
-	return isAntigravityAuth(auth) && m.antigravityOAuthDisabled()
+	return isAntigravityProviderAuth(auth) && m.antigravityOAuthDisabled()
 }
 
 // RefusedAuthIDs lists admitted auths that the current config refuses.
@@ -32,7 +32,7 @@ func (m *Manager) RefusedAuthIDs() []string {
 	defer m.mu.RUnlock()
 	var ids []string
 	for id, auth := range m.auths {
-		if isAntigravityAuth(auth) {
+		if isAntigravityProviderAuth(auth) {
 			ids = append(ids, id)
 		}
 	}

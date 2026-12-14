@@ -2,16 +2,17 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -31,7 +32,7 @@ func TestClaudeNativeWorkloadMarkerKeepsOutboundPrefixIdentical(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			marker := `{"type":"ephemeral"` + test.ttl + `}`
-			payload := []byte(fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":1000,"tools":[{"name":"read_file","description":"Read a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"cache_control":%[1]s}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-ts; cch=00000;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.","cache_control":%[1]s},{"type":"text","text":"Stable project instructions.","cache_control":%[1]s}],"messages":[{"role":"user","content":[{"type":"text","text":"Stable task.","cache_control":%[1]s}]}],"metadata":{"user_id":%[2]s},"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"},"stream":%[3]t}`, marker, userID, test.stream))
+			payload := []byte(fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":1000,"tools":[{"name":"read_file","description":"Read a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"cache_control":%[1]s}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-ts; cch=00000; cc_prompt_id=11111111-2222-4333-8444-555555555557;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.","cache_control":%[1]s},{"type":"text","text":"Stable project instructions.","cache_control":%[1]s}],"messages":[{"role":"user","content":[{"type":"text","text":"Stable task.","cache_control":%[1]s}]}],"metadata":{"user_id":%[2]s},"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"},"stream":%[3]t}`, marker, userID, test.stream))
 			auth := &cliproxyauth.Auth{
 				ID:         "native-workload-fixture",
 				Attributes: map[string]string{"api_key": "sk-ant-oat-test-oauth-key"},
@@ -67,7 +68,9 @@ func TestClaudeNativeWorkloadMarkerKeepsOutboundPrefixIdentical(t *testing.T) {
 				"claude-cli/2.1.321 (external, sdk-ts, agent-sdk/0.3.276, workload/cron)",
 				"claude-cli/2.1.321 (external, sdk-ts, agent-sdk/0.3.276)",
 			}
+			t.Cleanup(helps.ResetClaudeDiagnosticsForTest)
 			for _, userAgent := range inboundUserAgents {
+				helps.ResetClaudeDiagnosticsForTest()
 				headers := http.Header{
 					"User-Agent":     {userAgent},
 					"X-App":          {"cli"},

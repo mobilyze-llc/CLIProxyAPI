@@ -19,6 +19,9 @@ func statusFromError(err error) int {
 }
 
 func isAuthSelectionUnavailable(err error) bool {
+	if coreauth.IsExplicitSchedulerRejection(err) {
+		return false
+	}
 	type modelCooldownMarker interface {
 		IsModelCooldown() bool
 	}
@@ -36,8 +39,8 @@ func isAuthSelectionUnavailable(err error) bool {
 }
 
 func enrichAuthSelectionError(err error, providers []string, model string) error {
-	if err == nil {
-		return nil
+	if err == nil || coreauth.IsExplicitSchedulerRejection(err) {
+		return err
 	}
 
 	type modelCooldownMarker interface {
@@ -73,16 +76,27 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	}
 
 	cause := errors.Unwrap(err)
+	for cause != nil {
+		var innerAuthErr *coreauth.Error
+		if !errors.As(cause, &innerAuthErr) || innerAuthErr != authErr {
+			break
+		}
+		cause = errors.Unwrap(cause)
+	}
 	var upstreamSummary string
 	if cause != nil {
 		upstreamSummary = coreauth.ExtractUpstreamErrorSummary(cause.Error())
 	}
-	var detail string
-	if upstreamSummary != "" && !strings.Contains(baseMessage, upstreamSummary) {
-		detail = fmt.Sprintf("%s (providers=%s, model=%s; last upstream error: %s)", baseMessage, providerText, modelText, upstreamSummary)
-	} else {
-		detail = fmt.Sprintf("%s (providers=%s, model=%s)", baseMessage, providerText, modelText)
+	blockingSummary := coreauth.AuthUnavailableBlockingSummary(err)
+	contextParts := make([]string, 0, 3)
+	contextParts = append(contextParts, fmt.Sprintf("providers=%s, model=%s", providerText, modelText))
+	if blockingSummary != "" && !strings.Contains(baseMessage, blockingSummary) {
+		contextParts = append(contextParts, "blocked: "+blockingSummary)
 	}
+	if upstreamSummary != "" && !strings.Contains(baseMessage, upstreamSummary) {
+		contextParts = append(contextParts, "last upstream error: "+upstreamSummary)
+	}
+	detail := fmt.Sprintf("%s (%s)", baseMessage, strings.Join(contextParts, "; "))
 
 	// Clarify the most common alias confusion between Anthropic route names and internal provider keys.
 	if strings.Contains(","+providerText+",", ",claude,") {
@@ -134,8 +148,9 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 				continue
 			}
 			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			// Retry-After / Retry-After-Ms; keep the value written above.
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
 				continue
 			}
 			c.Writer.Header().Del(key)
@@ -201,7 +216,8 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
 				continue
 			}
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
 				continue
 			}
 			c.Writer.Header().Del(key)

@@ -2,7 +2,7 @@
 
 A fork of [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) that adds the `soonest-reset` credential selector (MASTRA-765). The selector sends each new session to the account whose weekly window resets soonest, among accounts that still have quota.
 
-- Base: upstream tag `v8.1.4` (`38fe9295`).
+- Base: upstream tag `v8.1.27` (`466d4c96`).
 - To move to a new upstream tag: `git fetch upstream --tags`, create a branch from `main`, and
   merge the tag into it. Keep `.github/workflows/` to our own workflows. Land the branch through
   a normal pull request, which Mergify merges with a merge commit. Do not rebase: a rebase needs a
