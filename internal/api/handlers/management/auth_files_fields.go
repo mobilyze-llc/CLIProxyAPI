@@ -438,9 +438,9 @@ func (h *Handler) tokenStoreWithBaseDir() coreauth.Store {
 	return store
 }
 
-func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
+func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) error {
 	if h == nil || record == nil {
-		return
+		return nil
 	}
 	var existingMap map[string]any
 
@@ -461,6 +461,9 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 		if fullPath != "" {
 			var canonicalMap map[string]any
 			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+				if errOwner := coreauth.CheckInferredAuthJSON(record, raw); errOwner != nil {
+					return errOwner
+				}
 				_ = json.Unmarshal(raw, &canonicalMap)
 			}
 			var legacyMap map[string]any
@@ -489,6 +492,7 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 	if len(existingMap) > 0 {
 		coreauth.MergeExistingAuthMetadata(record, existingMap)
 	}
+	return nil
 }
 
 type targetedOAuthSaveContextKey struct{}
@@ -599,7 +603,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				}
 			}
 		}
-		h.mergeExistingAuthFileMetadata(record)
+		if errMerge := h.mergeExistingAuthFileMetadata(record); errMerge != nil {
+			return "", errMerge
+		}
 		if binding != "" && metadataStringValue(record.Metadata, "paid_tier") == "" {
 			delete(record.Metadata, "paid_tier")
 		}

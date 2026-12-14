@@ -671,7 +671,7 @@ func (s *PostgresStore) checkInferredAuthTarget(ctx context.Context, auth *clipr
 	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
 		return fmt.Errorf("postgres store: %w: %s", errInferred, path)
 	}
-	if s.db == nil || !cliproxyauth.HasInferredAuthJSONName(auth) || cliproxyauth.AuthFileExistsNotDir(path) {
+	if s.db == nil || !cliproxyauth.HasInferredAuthJSONName(auth) {
 		return nil
 	}
 	relID, err := s.relativeAuthID(path)

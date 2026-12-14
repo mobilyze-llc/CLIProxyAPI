@@ -123,6 +123,9 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 				fullPath := filepath.Join(cfg.AuthDir, targetFile)
 				var canonicalMap map[string]any
 				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+					if errOwner := coreauth.CheckInferredAuthJSON(record, raw); errOwner != nil {
+						return record, "", errOwner
+					}
 					_ = json.Unmarshal(raw, &canonicalMap)
 				}
 				var legacyMap map[string]any

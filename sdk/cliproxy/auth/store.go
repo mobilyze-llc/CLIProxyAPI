@@ -71,15 +71,16 @@ func HasInferredAuthJSONName(auth *Auth) bool {
 	return EnsureAuthJSONFileName(name) != name
 }
 
-// CheckInferredAuthJSON returns ErrInferredAuthFileConflict when auth has an
-// inferred .json name and existing is not a credential of the same provider
-// without a conflicting email or account ID.
+// CheckInferredAuthJSON requires evidence of the same account before a save
+// can replace an existing credential under an inferred filename.
 func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
 	if !HasInferredAuthJSONName(auth) {
 		return nil
 	}
 	email, accountID := extractAuthIdentity(auth)
-	if !matchesExistingPluginAuthJSON(existing, strings.TrimSpace(ExpectedAuthProvider(auth)), email, accountID, strings.TrimSpace(auth.ID), false) {
+	id := strings.TrimSpace(auth.ID)
+	pluginID := auth.Attributes[AttributePluginOwned] == "true" && id != "" && strings.TrimSpace(auth.FileName) == EnsureAuthJSONFileName(id)
+	if !matchesExistingPluginAuthJSON(existing, ExpectedAuthProvider(auth), email, accountID, id, true, pluginID) {
 		return ErrInferredAuthFileConflict
 	}
 	return nil
@@ -330,10 +331,10 @@ func matchesExistingPluginAuthFile(fullPath, provider, recEmail, recAccountID, b
 	if errRead != nil {
 		return false
 	}
-	return matchesExistingPluginAuthJSON(raw, provider, recEmail, recAccountID, bareID, requireIdentity)
+	return matchesExistingPluginAuthJSON(raw, provider, recEmail, recAccountID, bareID, requireIdentity, false)
 }
 
-func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID, bareID string, requireIdentity bool) bool {
+func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID, bareID string, requireIdentity, pluginID bool) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -355,7 +356,7 @@ func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID,
 	if recEmail != "" && fileEmail != "" && !strings.EqualFold(recEmail, fileEmail) {
 		return false
 	}
-	if !requireIdentity {
+	if !requireIdentity || (pluginID && recEmail == "" && recAccountID == "" && fileEmail == "" && fileAccountID == "") {
 		return true
 	}
 	if fileAccountID != "" {
