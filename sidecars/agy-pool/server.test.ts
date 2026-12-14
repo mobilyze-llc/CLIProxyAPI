@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { type IncomingMessage, request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1700,6 +1700,19 @@ test('AUTO, MODE_UNSPECIFIED and VALIDATED allow text, ANY requires a call, and 
   }
 });
 
+test('returns 502 with the validation error when a quota-named function gets invalid arguments', async () => {
+  const declarations = [
+    {
+      name: 'check_quota',
+      description: 'Check a quota.',
+      parameters: { type: 'OBJECT', properties: { Path: { type: 'STRING' } }, required: ['Path'] },
+    },
+  ];
+  const response = await generate(toolRequest({ calls: [[0, { Path: 1 }]] }, declarations, 'VALIDATED'));
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error.message, /^invalid function arguments for check_quota: /u);
+});
+
 test('holds thoughts for quota and executor errors, redacts routes and does not stop on thoughts', async () => {
   const generationConfig = { thinkingConfig: { includeThoughts: true }, stopSequences: ['STOP'] };
   for (const text of ['THINK INBANDSPLIT', 'THINK ERRORUPDATE', 'THINK TOOLBOX', 'THINK SESSIONERROR']) {
@@ -1802,6 +1815,32 @@ test('clears a read-only MCP cache, revokes routes on worker exit and pool close
     await local.close();
   }
   assert.equal(worker.sessions.size, 0);
+});
+
+test('replaces a symlinked MCP cache with a read-only directory and leaves the link target untouched', async () => {
+  const outside = await mkdtemp(join(tmpdir(), 'agy-pool-outside-'));
+  await writeFile(join(outside, 'sentinel'), 'keep');
+  await chmod(outside, 0o750);
+  const mcp = join(profilesDir, 'linked', '.gemini', 'antigravity-cli', 'mcp');
+  await mkdir(dirname(mcp), { recursive: true });
+  await symlink(outside, mcp);
+  const local = await startPool({
+    port: 0,
+    bin: fileURLToPath(new URL('./fake-acp.mjs', import.meta.url)),
+    profilesDir,
+    accounts: new Map([[email, 'linked']]),
+  });
+  try {
+    assert.ok((await lstat(mcp)).isDirectory());
+    assert.equal((await stat(mcp)).mode & 0o777, 0o555);
+    assert.deepEqual(await readdir(mcp), []);
+    assert.deepEqual(await readdir(outside), ['sentinel']);
+    assert.equal(await readFile(join(outside, 'sentinel'), 'utf8'), 'keep');
+    assert.equal((await stat(outside)).mode & 0o777, 0o750);
+  } finally {
+    await local.close();
+    await rm(outside, { recursive: true, force: true });
+  }
 });
 
 test('accepts singular example schema annotations and stops cleanly on stopSequences in ANY mode', async () => {
