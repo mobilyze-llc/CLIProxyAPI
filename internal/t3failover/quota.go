@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (
@@ -11,7 +13,6 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/sirupsen/logrus"
-	"golang.org/x/sync/singleflight"
 )
 
 type quotaState int
@@ -143,9 +144,7 @@ func readResponse(resp *http.Response, out any) error {
 }
 
 type pool struct {
-	url   string
-	ctx   context.Context
-	reads singleflight.Group
+	url string
 }
 
 func (p *pool) get(ctx context.Context, path, email string, out any) error {
@@ -191,18 +190,9 @@ func (p *pool) ready(ctx context.Context) map[string]bool {
 }
 
 func (p *pool) check(ctx context.Context, email, family string, now func() time.Time) quota {
-	ch := p.reads.DoChan(email, func() (any, error) {
-		var u usage
-		err := p.get(p.ctx, "/usage?includeDisabled=1", email, &u)
-		return u, err
-	})
-	select {
-	case <-ctx.Done():
+	var u usage
+	if p.get(ctx, "/usage?includeDisabled=1", email, &u) != nil {
 		return quota{}
-	case r := <-ch:
-		if r.Err != nil {
-			return quota{}
-		}
-		return classify(r.Val.(usage), family, now())
 	}
+	return classify(u, family, now())
 }

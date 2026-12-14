@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (
@@ -269,8 +271,10 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 		Model:          i.ModelSelectionRaw,
 	}
 	cmd.Mode.Type = "start_immediately"
-	if s.call(s.ctx, "orchestration.dispatchCommand", cmd, nil) != nil {
-		s.record(s.Name, "dispatch_failed")
+	if errDispatch := s.callSend(ctx, s.ctx, "orchestration.dispatchCommand", cmd, nil); errDispatch != nil {
+		if ctx.Err() == nil || s.ctx.Err() != nil {
+			s.record(s.Name, "dispatch_failed")
+		}
 		return
 	}
 	i.State = "dispatched"

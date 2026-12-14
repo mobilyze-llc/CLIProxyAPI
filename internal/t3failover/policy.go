@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (

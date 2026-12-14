@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (
@@ -45,7 +47,6 @@ func New(c Config) *Controller {
 }
 
 func (c *Controller) Run(ctx context.Context) {
-	c.pool.ctx = ctx
 	var wg sync.WaitGroup
 	for _, host := range c.config.Hosts {
 		wg.Go(func() {
@@ -106,6 +107,7 @@ func (w *watcher) watch(ctx context.Context) {
 		if err == nil {
 			w.generation++
 			connCtx, cancel := context.WithCancel(ctx)
+			client.cancel = cancel
 			s := session{watcher: w, rpc: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}}
 			stop := context.AfterFunc(connCtx, client.close)
 			err = s.subscribe()
@@ -188,7 +190,7 @@ func (s *session) item(raw json.RawMessage) error {
 		old := s.rows
 		s.rows = rows
 		for id, runID := range s.baseline {
-			if rows[id].LatestRunID != runID {
+			if r, ok := rows[id]; ok && r.LatestRunID != runID {
 				delete(s.baseline, id)
 			}
 		}
@@ -226,7 +228,6 @@ func (s *session) item(raw json.RawMessage) error {
 		previous, exists := s.rows[id]
 		if e.Kind == "thread.removed" || e.Location != "active" {
 			delete(s.rows, id)
-			delete(s.baseline, id)
 			s.schedule(id)
 			break
 		}

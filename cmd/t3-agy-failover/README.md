@@ -4,7 +4,7 @@ Run one controller for the configured T3 hosts. It watches active threads and co
 
 ## Install
 
-Build from the repository root on the controller host.
+Build from the repository root on the controller host. The controller builds only for Unix hosts.
 
 ```sh
 umask 077

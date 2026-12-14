@@ -1,9 +1,10 @@
+//go:build unix
+
 package t3failover
 
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -30,9 +31,6 @@ func TestConfig(t *testing.T) {
 		{"empty accounts", "hosts.0.accounts", `[]`, 0600, 0600},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if runtime.GOOS == "windows" && strings.HasSuffix(tc.name, " mode") {
-				t.Skip("POSIX file modes")
-			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "config")
 			token := filepath.Join(dir, "token")

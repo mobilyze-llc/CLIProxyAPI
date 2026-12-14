@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (
@@ -48,6 +50,7 @@ func AcquireTicket(ctx context.Context, h Host) (string, error) {
 
 type rpc struct {
 	ws     *websocket.Conn
+	cancel context.CancelFunc
 	writer sync.Mutex
 	next   atomic.Uint64
 	calls  sync.Map
@@ -59,7 +62,19 @@ func connect(ctx context.Context, h Host) (*rpc, error) {
 		return nil, err
 	}
 	dialer := net.Dialer{KeepAlive: 30 * time.Second}
-	d := websocket.Dialer{NetDialContext: dialer.DialContext}
+	stop := func() bool { return false }
+	defer func() { stop() }()
+	d := websocket.Dialer{NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		conn, errConn := dialer.DialContext(dialCtx, network, addr)
+		if errConn == nil {
+			stop = context.AfterFunc(ctx, func() {
+				if errClose := conn.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+					logrus.Warn("WebSocket handshake close failed")
+				}
+			})
+		}
+		return conn, errConn
+	}}
 	address := "ws" + strings.TrimPrefix(h.BaseURL, "http") + "/ws?orchestrationProtocol=2&wsTicket=" + url.QueryEscape(ticket)
 	ws, resp, errDial := d.DialContext(ctx, address, nil)
 	if errDial != nil {
@@ -105,22 +120,29 @@ func (c *rpc) write(ctx context.Context, msg any) error {
 	}
 	if c.ws.WriteMessage(websocket.TextMessage, data) != nil {
 		c.close()
+		if c.cancel != nil {
+			c.cancel()
+		}
 		return errRPC
 	}
 	return nil
 }
 
 func (c *rpc) call(ctx context.Context, method string, payload, out any) error {
+	return c.callSend(ctx, ctx, method, payload, out)
+}
+
+func (c *rpc) callSend(sendCtx, waitCtx context.Context, method string, payload, out any) error {
 	id := strconv.FormatUint(c.next.Add(1), 10)
 	ch := make(chan json.RawMessage, 1)
 	c.calls.Store(id, ch)
 	defer c.calls.Delete(id)
-	if err := c.write(ctx, request{"Request", id, method, payload, []string{}}); err != nil {
+	if err := c.write(sendCtx, request{"Request", id, method, payload, []string{}}); err != nil {
 		return err
 	}
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-waitCtx.Done():
+		return waitCtx.Err()
 	case data := <-ch:
 		if data == nil || (out != nil && json.Unmarshal(data, out) != nil) {
 			return errRPC

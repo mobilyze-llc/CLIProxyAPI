@@ -1,3 +1,5 @@
+//go:build unix
+
 package t3failover
 
 import (
@@ -91,7 +93,11 @@ func openJournal(dir string) *journal {
 		if _, errStat := os.Lstat(dirs[0]); !os.IsNotExist(errStat) {
 			break
 		}
-		dirs = append([]string{filepath.Dir(dirs[0])}, dirs...)
+		parent := filepath.Dir(dirs[0])
+		if parent == dirs[0] {
+			break
+		}
+		dirs = append([]string{parent}, dirs...)
 	}
 	if os.MkdirAll(dir, 0700) != nil || !checkPrivateDir(dir) {
 		return j
