@@ -438,14 +438,46 @@ func (h *Handler) tokenStoreWithBaseDir() coreauth.Store {
 	return store
 }
 
-func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
+func (h *Handler) readLoginAuthFile(path string) ([]byte, error) {
+	dir := h.currentHandlerAuthDir()
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("auth directory not configured")
+	}
+	base, errBase := filepath.Abs(dir)
+	if errBase != nil {
+		return nil, errBase
+	}
+	target, errTarget := filepath.Abs(path)
+	if errTarget != nil {
+		return nil, errTarget
+	}
+	rel, errRel := filepath.Rel(base, target)
+	if errRel != nil || !filepath.IsLocal(rel) {
+		return nil, errors.New("login destination outside auth directory")
+	}
+	root, errOpen := os.OpenRoot(base)
+	if errOpen != nil {
+		return nil, errOpen
+	}
+	data, errRead := root.ReadFile(rel)
+	if errClose := root.Close(); errClose != nil {
+		return nil, errClose
+	}
+	return data, errRead
+}
+
+func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) error {
 	if h == nil || record == nil {
-		return
+		return nil
 	}
 	var existingMap map[string]any
 
 	if fullPath := h.authRecordPath(record); fullPath != "" {
-		if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+		raw, errRead := h.readLoginAuthFile(fullPath)
+		if errRead != nil && !errors.Is(errRead, os.ErrNotExist) {
+			return fmt.Errorf("read existing login metadata: %w", errRead)
+		}
+		if len(raw) > 0 {
 			_ = json.Unmarshal(raw, &existingMap)
 		}
 	}
@@ -466,6 +498,7 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 	if len(existingMap) > 0 {
 		coreauth.MergeExistingAuthMetadata(record, existingMap)
 	}
+	return nil
 }
 
 type targetedOAuthSaveContextKey struct{}
@@ -572,7 +605,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				}
 			}
 		}
-		h.mergeExistingAuthFileMetadata(record)
+		if errMerge := h.mergeExistingAuthFileMetadata(record); errMerge != nil {
+			return "", errMerge
+		}
 		if binding != "" && metadataStringValue(record.Metadata, "paid_tier") == "" {
 			delete(record.Metadata, "paid_tier")
 		}

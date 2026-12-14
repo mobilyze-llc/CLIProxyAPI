@@ -1954,7 +1954,7 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 		var rb savedPluginRecordRollback
 		candidatePath := h.authRecordPath(record)
 		if candidatePath != "" {
-			prevBytes, errRead := os.ReadFile(candidatePath)
+			prevBytes, errRead := h.readLoginAuthFile(candidatePath)
 			if errRead == nil {
 				rb.existedOnDisk = true
 				rb.prevDiskBytes = prevBytes
