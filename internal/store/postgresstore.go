@@ -248,12 +248,9 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: %w", errWeight)
 	}
 
-	path, err := s.resolveAuthPath(auth)
+	path, err := cliproxyauth.ResolveAuthPath(auth, s.authDir)
 	if err != nil {
-		return "", err
-	}
-	if path == "" {
-		return "", fmt.Errorf("postgres store: missing file path attribute for %s", auth.ID)
+		return "", fmt.Errorf("postgres store: %w", err)
 	}
 
 	// Runtime updates must not recreate a disabled credential whose source file
@@ -627,31 +624,6 @@ func (s *PostgresStore) deleteAuthRecord(ctx context.Context, relID string) erro
 		return fmt.Errorf("postgres store: delete auth record: %w", err)
 	}
 	return nil
-}
-
-func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
-	if auth == nil {
-		return "", fmt.Errorf("postgres store: auth is nil")
-	}
-	if auth.Attributes != nil {
-		if p := strings.TrimSpace(auth.Attributes["path"]); p != "" {
-			return p, nil
-		}
-	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		if filepath.IsAbs(fileName) {
-			return fileName, nil
-		}
-		return filepath.Join(s.authDir, fileName), nil
-	}
-	id := strings.TrimSpace(auth.ID)
-	if id == "" {
-		return "", fmt.Errorf("postgres store: missing id")
-	}
-	if filepath.IsAbs(id) {
-		return id, nil
-	}
-	return filepath.Join(s.authDir, filepath.FromSlash(id)), nil
 }
 
 func (s *PostgresStore) relativeAuthID(path string) (string, error) {

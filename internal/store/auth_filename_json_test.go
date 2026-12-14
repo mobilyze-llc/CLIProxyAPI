@@ -107,21 +107,14 @@ func TestStoresSaveUsesExactIDWhenFileNameEmpty(t *testing.T) {
 			Metadata: map[string]any{"type": "xiaoyiwork", "access_token": "tok-obj"},
 		}
 		savedPath, errSave := objStore.Save(context.Background(), record)
-		if errSave != nil {
-			t.Fatalf("ObjectTokenStore.Save error: %v", errSave)
+		if errSave == nil {
+			t.Fatalf("ObjectTokenStore.Save path = %q, want refusal of a name List cannot reload", savedPath)
 		}
-		wantPath := filepath.Join(authDir, bareID)
-		if savedPath != wantPath {
-			t.Fatalf("ObjectTokenStore.Save path = %q, want %q", savedPath, wantPath)
+		if _, errStat := os.Stat(filepath.Join(authDir, bareID)); !os.IsNotExist(errStat) {
+			t.Fatalf("local file %q written before refusal: %v", bareID, errStat)
 		}
-		if record.FileName != bareID {
-			t.Fatalf("record.FileName = %q, want %q", record.FileName, bareID)
-		}
-		if _, exists := objects["auths/"+bareID]; !exists {
-			t.Fatalf("object %q missing, objects=%v", "auths/"+bareID, objects)
-		}
-		if objects["auths/"+otherFileName] != otherAccount {
-			t.Fatalf("other account object = %q, want unchanged", objects["auths/"+otherFileName])
+		if len(objects) != 1 || objects["auths/"+otherFileName] != otherAccount {
+			t.Fatalf("objects = %v, want only the unchanged other account", objects)
 		}
 	})
 }

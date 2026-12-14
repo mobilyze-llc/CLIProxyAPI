@@ -438,6 +438,10 @@ func (h *Handler) tokenStoreWithBaseDir() coreauth.Store {
 	return store
 }
 
+func (h *Handler) loginAuthPath(record *coreauth.Auth) (string, error) {
+	return coreauth.StoreAuthPath(h.tokenStoreWithBaseDir(), record, h.currentHandlerAuthDir())
+}
+
 func (h *Handler) readLoginAuthFile(path string) ([]byte, error) {
 	dir := h.currentHandlerAuthDir()
 	if strings.TrimSpace(dir) == "" {
@@ -472,14 +476,16 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) error {
 	}
 	var existingMap map[string]any
 
-	if fullPath := h.authRecordPath(record); fullPath != "" {
-		raw, errRead := h.readLoginAuthFile(fullPath)
-		if errRead != nil && !errors.Is(errRead, os.ErrNotExist) {
-			return fmt.Errorf("read existing login metadata: %w", errRead)
-		}
-		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &existingMap)
-		}
+	fullPath, errPath := h.loginAuthPath(record)
+	if errPath != nil {
+		return errPath
+	}
+	raw, errRead := h.readLoginAuthFile(fullPath)
+	if errRead != nil && !errors.Is(errRead, os.ErrNotExist) {
+		return fmt.Errorf("read existing login metadata: %w", errRead)
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &existingMap)
 	}
 
 	if existingMap == nil && h.authManager != nil {
@@ -592,10 +598,12 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 		}
 	} else {
 		if binding != "" {
-			if path := h.authRecordPath(record); path != "" {
-				if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
-					return "", errOwner
-				}
+			path, errPath := h.loginAuthPath(record)
+			if errPath != nil {
+				return "", errPath
+			}
+			if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
+				return "", errOwner
 			}
 			if h.authManager != nil {
 				if existing, ok := h.authManager.GetByID(record.ID); ok && existing != nil {

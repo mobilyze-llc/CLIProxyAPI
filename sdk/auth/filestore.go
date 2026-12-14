@@ -83,12 +83,9 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 		return "", fmt.Errorf("auth filestore: %w", errWeight)
 	}
 
-	path, err := s.resolveAuthPath(auth)
+	path, err := cliproxyauth.ResolveAuthPath(auth, s.baseDirSnapshot())
 	if err != nil {
-		return "", err
-	}
-	if path == "" {
-		return "", fmt.Errorf("auth filestore: missing file path attribute for %s", auth.ID)
+		return "", fmt.Errorf("auth filestore: %w", err)
 	}
 
 	// Runtime updates must not recreate a disabled credential whose source file
@@ -470,38 +467,6 @@ func (s *FileTokenStore) idFor(path, baseDir string) string {
 		id = strings.ToLower(id)
 	}
 	return id
-}
-
-func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
-	if auth == nil {
-		return "", fmt.Errorf("auth filestore: auth is nil")
-	}
-	if auth.Attributes != nil {
-		if p := strings.TrimSpace(auth.Attributes["path"]); p != "" {
-			return p, nil
-		}
-	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		if filepath.IsAbs(fileName) {
-			return fileName, nil
-		}
-		if dir := s.baseDirSnapshot(); dir != "" {
-			return filepath.Join(dir, fileName), nil
-		}
-		return fileName, nil
-	}
-	id := strings.TrimSpace(auth.ID)
-	if id == "" {
-		return "", fmt.Errorf("auth filestore: missing id")
-	}
-	if filepath.IsAbs(id) {
-		return id, nil
-	}
-	dir := s.baseDirSnapshot()
-	if dir == "" {
-		return "", fmt.Errorf("auth filestore: directory not configured")
-	}
-	return filepath.Join(dir, id), nil
 }
 
 func (s *FileTokenStore) labelFor(metadata map[string]any) string {

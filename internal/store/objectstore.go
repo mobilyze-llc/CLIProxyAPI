@@ -184,12 +184,9 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: %w", errWeight)
 	}
 
-	path, err := s.resolveAuthPath(auth)
+	path, err := s.ResolveAuthPath(auth)
 	if err != nil {
 		return "", err
-	}
-	if path == "" {
-		return "", fmt.Errorf("object store: missing file path attribute for %s", auth.ID)
 	}
 
 	// Runtime updates must not recreate a disabled credential whose source file
@@ -589,17 +586,22 @@ func (s *ObjectTokenStore) prefixedKey(key string) string {
 	return strings.TrimLeft(s.cfg.Prefix+"/"+key, "/")
 }
 
-func (s *ObjectTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
+// ResolveAuthPath returns the mirror file Save writes for auth and refuses names List cannot reload.
+func (s *ObjectTokenStore) ResolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
 	if auth == nil {
 		return "", fmt.Errorf("object store: auth is nil")
 	}
-	if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
-		return s.resolveMirrorPath(path)
+	name := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath])
+	if name == "" {
+		name = strings.TrimSpace(auth.FileName)
 	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		return s.resolveMirrorPath(fileName)
+	if name == "" {
+		name = strings.TrimSpace(auth.ID)
 	}
-	return s.resolveMirrorPath(strings.TrimSpace(auth.ID))
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return "", fmt.Errorf("object store: auth %q must name a .json file", name)
+	}
+	return s.resolveMirrorPath(name)
 }
 
 func (s *ObjectTokenStore) resolveMirrorPath(name string) (string, error) {

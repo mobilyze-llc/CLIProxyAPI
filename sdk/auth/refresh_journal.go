@@ -18,9 +18,9 @@ func (s *FileTokenStore) RefreshJournalFor(auth *coreauth.Auth) (codex.RefreshJo
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
-		path, errPath := s.resolveAuthPath(auth)
+		path, errPath := coreauth.ResolveAuthPath(auth, dir)
 		if errPath != nil {
-			return nil, errPath
+			return nil, fmt.Errorf("auth filestore: %w", errPath)
 		}
 		canonical, errCanonical := filepath.EvalSymlinks(path)
 		if errCanonical == nil {

@@ -385,7 +385,7 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 		}
 		records = append(records, record)
 	}
-	if errName := ValidateLoginAuthFileNames(records); errName != nil {
+	if errName := ValidateLoginAuthFileNames(store, records); errName != nil {
 		return nil, errName
 	}
 	savedPaths := make([]string, 0, len(records))
@@ -401,9 +401,18 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 	return savedPaths, nil
 }
 
-func ValidateLoginAuthFileNames(records []*coreauth.Auth) error {
+func ValidateLoginAuthFileNames(store coreauth.Store, records []*coreauth.Auth) error {
+	resolver, _ := store.(coreauth.AuthPathResolver)
 	for _, record := range records {
-		if record == nil || strings.TrimSpace(record.Attributes[coreauth.AttributePath]) != "" {
+		if record == nil {
+			continue
+		}
+		if resolver != nil {
+			if _, errPath := resolver.ResolveAuthPath(record); errPath != nil {
+				return fmt.Errorf("pluginhost: %w", errPath)
+			}
+		}
+		if strings.TrimSpace(record.Attributes[coreauth.AttributePath]) != "" {
 			continue
 		}
 		name := firstNonEmpty(record.FileName, record.ID)
