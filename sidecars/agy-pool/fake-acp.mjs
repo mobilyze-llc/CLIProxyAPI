@@ -34,7 +34,7 @@ const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.
 const update = (sessionId, value) => write({ method: 'session/update', params: { sessionId, update: value } });
 const chunk = (sessionId, text) => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
 
-function permission(sessionId, name, toolCall = { title: name, name }) {
+function permission(sessionId, name, toolCall = { title: name, name }, once = true) {
   const id = `${sessionId}:${name}`;
   write({
     id,
@@ -44,7 +44,7 @@ function permission(sessionId, name, toolCall = { title: name, name }) {
       toolCall: { toolCallId: id, ...toolCall },
       options: [
         { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
-        { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+        ...(once ? [{ optionId: 'allow-once', kind: 'allow_once', name: 'Allow' }] : []),
         { optionId: 'reject-always', kind: 'reject_always', name: 'Always reject' },
         { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
       ],
@@ -186,12 +186,85 @@ async function imageTurn(id, sessionId, text) {
   done();
 }
 
+const sessions = new Map();
+
+async function mcp(server, method, params = {}) {
+  const id = method.startsWith('notifications/') ? undefined : randomUUID();
+  const response = await fetch(server.url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+  });
+  if (response.status === 202 && id === undefined) return;
+  if (!response.ok) throw new Error('MCP HTTP ' + response.status);
+  const reply = await response.json();
+  if (reply.id !== id || reply.error) throw new Error(reply.error?.message ?? 'wrong MCP id');
+  return reply.result;
+}
+
+async function connect({ cwd, mcpServers }, sessionId) {
+  const [server] = mcpServers;
+  if (!server) return;
+  const info = await mcp(server, 'initialize', { protocolVersion: '2025-03-26' });
+  if (info.serverInfo.name !== server.name || !info.capabilities.tools) throw new Error('invalid MCP server');
+  await mcp(server, 'notifications/initialized');
+  await mcp(server, 'ping');
+  const { tools } = await mcp(server, 'tools/list');
+  const hooks = JSON.parse(readFileSync(join(cwd, '.agents', 'hooks.json'), 'utf8'));
+  const terminate = hooks.stop.PostInvocation.some(({ command }) =>
+    command.includes('"terminationBehavior":"terminate"'),
+  );
+  sessions.set(sessionId, { server, tools, terminate });
+  appendFileSync(log, JSON.stringify({ sessionId, tools }) + '\n');
+}
+
+async function toolTurn(id, sessionId, plan) {
+  const { server, tools, terminate } = sessions.get(sessionId);
+  const fullName = (index) => 'mcp_' + server.name + '_' + tools[index].name;
+  if (plan.probePermissions) {
+    const name = fullName(0);
+    for (const other of ['manage_task', 'list_resources', 'read_resource', 'run_command', name + '_extra']) {
+      await permission(sessionId, other, { name: other, title: name });
+    }
+    await permission(sessionId, 'title', { title: name });
+    await permission(randomUUID(), 'unknown', { name });
+    await permission(sessionId, 'persistent', { name }, false);
+    for (const [otherId] of sessions) {
+      if (otherId !== sessionId) await permission(otherId, 'foreign', { name });
+    }
+  }
+  if (plan.text) chunk(sessionId, plan.text);
+  const pending = [];
+  for (const [i, [index, args]] of (plan.calls ?? []).entries()) {
+    const name = fullName(index);
+    const toolCallId = sessionId + ':' + i;
+    const toolCall = { name, toolCallId, rawInput: args, title: name };
+    update(sessionId, { sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
+    if (await permission(sessionId, String(i), toolCall)) pending.push({ toolCallId, index, args });
+  }
+  if (plan.reverse) pending.reverse();
+  for (const { toolCallId, index, args } of pending) {
+    const result = await mcp(server, 'tools/call', { name: tools[index].name, arguments: args });
+    if (result.content[0].text !== 'OK') throw new Error('unexpected MCP result');
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' });
+  }
+  if (!terminate) chunk(sessionId, 'unexpected second invocation');
+  write({ id, result: { stopReason: plan.stopReason ?? 'end_turn', usage } });
+}
+
 function prompt(id, { sessionId, prompt: blocks }) {
   const count = (prompts.get(sessionId) ?? 0) + 1;
   prompts.set(sessionId, count);
   const text = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
   const image = blocks.find((block) => block.type === 'image');
   if (agent === 'wandermuse-image') return void imageTurn(id, sessionId, text);
+  if (text.includes('THINK') || text.startsWith('MCP ')) {
+    update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking STOP' } });
+  }
+  if (text.startsWith('MCP ')) {
+    toolTurn(id, sessionId, JSON.parse(text.slice(4))).catch((error) => write({ id, error: { message: error.message } }));
+    return;
+  }
   if (text.includes('BADALWAYS')) alwaysBad.add(sessionId);
   if (text.includes('INBANDREPAIR')) quotaOnRepair.add(sessionId);
   if (text.includes('TUPLE')) tuples.set(sessionId, text.includes('TUPLEBAD'));
@@ -206,7 +279,13 @@ function prompt(id, { sessionId, prompt: blocks }) {
       details: [quotaFailure, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '9s' }],
     },
   };
-  if (text.includes('INBANDSPLIT')) {
+  if (text.includes('TOOLBOX')) {
+    chunk(sessionId, '⚠ agent executor error: toolbox ' + sessions.get(sessionId)?.server.url);
+    unmetered();
+  } else if (text.includes('SESSIONERROR')) {
+    update(sessionId, { sessionUpdate: 'error', error: { message: 'toolbox construction failed' } });
+    done();
+  } else if (text.includes('INBANDSPLIT')) {
     update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1048576 });
     chunk(sessionId, '\n');
     chunk(sessionId, notice.slice(0, 16));
@@ -317,7 +396,7 @@ async function usageCommand() {
 if (process.argv[2] === 'usage') await usageCommand();
 else createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
-  appendFileSync(log, `${JSON.stringify({ pid: process.pid, ...message })}\n`);
+  appendFileSync(log, `${JSON.stringify({ pid: process.pid, ...message }, (key, value) => key === 'url' ? '[redacted]' : value)}\n`);
   const { id, method, params } = message;
   if (method === undefined && permissions.has(id)) {
     permissions.get(id)(message.result);
@@ -329,9 +408,15 @@ else createInterface({ input: process.stdin }).on('line', (line) => {
     mkdirSync(join(appData, 'conversations'), { recursive: true });
     mkdirSync(join(appData, 'brain', sessionId), { recursive: true });
     writeFileSync(join(appData, 'conversations', `${sessionId}.db`), '');
-    write({ id, result: { sessionId } });
+    connect(params, sessionId).then(
+      () => write({ id, result: { sessionId } }),
+      (error) => write({ id, error: { message: error.message } }),
+    );
   }
-  else if (method === 'session/set_model' || method === 'session/close') write({ id, result: {} });
+  else if (method === 'session/set_model' || method === 'session/close') {
+    if (method === 'session/close') sessions.delete(params.sessionId);
+    write({ id, result: {} });
+  }
   else if (method === 'session/prompt') prompt(id, params);
   else if (method === 'session/cancel' && waiting.has(params.sessionId)) {
     write({ id: waiting.get(params.sessionId), result: { stopReason: 'cancelled', usage } });
