@@ -262,7 +262,7 @@ func (f *fixture) snapshot(rows string) {
 
 func (f *fixture) fail() {
 	f.snapshot(historical)
-	f.chunk(`{"kind":"thread.updated","location":"active","sequence":2,"thread":` + shellA + `}`)
+	f.chunk(`{"kind":"thread.updated","location":"active","sequence":2,"thread":` + f.shell + `}`)
 }
 
 func (f *fixture) until(status int, want ...string) string {
@@ -293,11 +293,92 @@ func (f *fixture) until(status int, want ...string) string {
 	}
 }
 
-func TestContinuationChain(t *testing.T) {
-	var logs bytes.Buffer
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLogs(t *testing.T) *logBuffer {
+	var logs logBuffer
 	old := logrus.StandardLogger().Out
 	logrus.SetOutput(&logs)
 	t.Cleanup(func() { logrus.SetOutput(old) })
+	return &logs
+}
+
+func TestTurn1AndMidThreadFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name, runID string
+		ordinal     int
+	}{{"turn-1", "r1", 1}, {"mid-thread", "r2", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			failed := &f.p.Runs[0]
+			failed.ID, failed.Ordinal = tc.runID, tc.ordinal
+			if tc.ordinal == 2 {
+				f.p.Runs = []run{{ID: "r1", Ordinal: 1, Status: "completed", ProviderInstanceID: "a"}, *failed}
+			}
+			f.p.Thread.LatestRunID = tc.runID
+			f.p.TurnItems[0].RunID = tc.runID
+			doc := ojson.NewDocString(shellA)
+			if err := doc.Set("latestRunId", tc.runID); err != nil {
+				t.Fatal(err)
+			}
+			f.shell = doc.String()
+			f.start()
+			f.fail()
+			cmd := receive(t, f.commands)
+			if cmd.ManualContinuationOfRunID != tc.runID || cmd.ModelSelection.InstanceID != "b" || cmd.ModelSelection.Model != "gemini-x" || !bytes.Equal(cmd.ModelSelection.Options, failed.ModelSelection.Options) {
+				t.Fatalf("wrong continuation for %s", tc.runID)
+			}
+		})
+	}
+}
+
+func TestThreadRemoved(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	f.fail()
+	receive(t, f.commands)
+	f.until(200, `"switches":1`)
+	if f.ctl.journal.lookup("bee", "thread").State != "active" {
+		t.Fatal("missing active episode")
+	}
+	f.chunk(`{"kind":"thread.removed","threadId":"thread","sequence":3}`)
+	deadline := time.After(5 * time.Second)
+	for f.ctl.journal.lookup("bee", "thread").State != "" {
+		select {
+		case <-deadline:
+			t.Fatal("removed thread still journaled")
+		default:
+			runtime.Gosched()
+		}
+	}
+	f.send(`{"_tag":"Chunk","requestId":"0","values":[{"kind":"thread.patched","threadId":"thread","location":"active","sequence":4,"patch":{"status":"running"}}]}`)
+	receive(t, f.delays)
+	f.resume <- struct{}{}
+	if receive(t, f.acks) != "{}" {
+		t.Fatal("accepted a patch for a removed thread")
+	}
+	if len(f.commands) != 0 {
+		t.Fatal("dispatched after removal")
+	}
+}
+
+func TestContinuationChain(t *testing.T) {
+	logs := captureLogs(t)
 	f := newFixture(t)
 	f.start()
 	f.snapshot(historical + `,{"id":"thread","latestRunId":"r","activeRunId":"r","status":"running","providerInstanceId":"a"}`)
@@ -387,6 +468,7 @@ func TestDelayedReread(t *testing.T) {
 }
 
 func TestBlockedHosts(t *testing.T) {
+	logs := captureLogs(t)
 	f := newFixture(t)
 	var blocked atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -417,7 +499,13 @@ func TestBlockedHosts(t *testing.T) {
 	f.fail()
 	receive(t, f.commands)
 	data := f.until(503, `"ticket":{"state":"blocked_auth"`, `"auth":{"state":"blocked_auth"`, `"upgrade":{"state":"blocked_protocol"`, `"switches":1`)
-	if strings.Contains(data, secrets) || len(f.delays) > 0 || blocked.Load() != 3 {
+	output := logs.String()
+	for _, fields := range []string{"host=ticket reason=blocked_auth", "host=auth reason=blocked_auth", "host=upgrade reason=blocked_protocol"} {
+		if !strings.Contains(output, `level=error msg="host halted" `+fields) {
+			t.Errorf("missing halt log for %s", fields)
+		}
+	}
+	if strings.Contains(data+output, secrets) || strings.Contains(output, "sentinel-ticket") || len(f.delays) > 0 || blocked.Load() != 3 {
 		t.Error("blocked host retried or leaked secret")
 	}
 }
