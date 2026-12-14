@@ -71,8 +71,9 @@ func HasInferredAuthJSONName(auth *Auth) bool {
 	return EnsureAuthJSONFileName(name) != name
 }
 
-// CheckInferredAuthJSON requires evidence of the same account before a save
-// can replace an existing credential under an inferred filename.
+// CheckInferredAuthJSON returns ErrInferredAuthFileConflict unless an inferred
+// filename targets the same provider and account. For a plugin-owned record,
+// ID plus .json identifies the account when both records lack email and account ID.
 func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
 	if !HasInferredAuthJSONName(auth) {
 		return nil
@@ -87,7 +88,7 @@ func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
 }
 
 // CheckInferredAuthJSONFile applies CheckInferredAuthJSON to the file at path
-// when it exists.
+// when it exists. An unreadable file returns ErrInferredAuthFileConflict.
 func CheckInferredAuthJSONFile(auth *Auth, path string) error {
 	if !HasInferredAuthJSONName(auth) {
 		return nil
