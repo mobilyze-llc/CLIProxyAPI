@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -73,7 +74,7 @@ func (s *Server) museCodeCredential() (*auth.Auth, string, string) {
 		if !strings.EqualFold(candidate.Provider, "meta") || candidate.Disabled || candidate.Status == auth.StatusDisabled {
 			continue
 		}
-		baseURL, token := helps.MetaCreds(candidate)
+		baseURL, token := sdkauth.MetaCredentials(candidate)
 		if token == "" {
 			continue
 		}

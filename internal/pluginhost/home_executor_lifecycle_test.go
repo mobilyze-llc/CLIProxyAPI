@@ -115,7 +115,6 @@ func TestHomeExecutorDispatchLifecycleRejections(t *testing.T) {
 	for _, operation := range []string{"execute", "stream", "count"} {
 		for _, event := range []string{"reload-same-version", "rpc-quiesced", "client-closed"} {
 			t.Run(operation+"/"+event, func(t *testing.T) {
-				ctx := coreusage.WithTraceID(t.Context(), t.Name())
 				var oldCalls, newCalls atomic.Int32
 				previous := newHomeLifecycleClient(func(method string) ([]byte, error) {
 					switch method {
@@ -139,11 +138,12 @@ func TestHomeExecutorDispatchLifecycleRejections(t *testing.T) {
 				manager.SetHomePluginExecutorResolver(host)
 				manager.SetRetryConfig(2, 0, 2)
 				auth := homeExecutorTestAuth("selected-token", "existing-project", time.Now().Add(time.Hour))
+				auth.ID = fmt.Sprintf("%s-%d", t.Name(), testUsageBarrierID.Add(1))
 				dispatcher := &homeExecutorTestDispatcher{payload: homeExecutorDispatchJSON(t, auth, homePluginID)}
 				registry := executionregistry.New()
 				var releases int
 				registry.SetReleaseSink(func(group executionregistry.ReleaseGroup, _ int64) {
-					if group.CredentialID != homePluginAuth || group.Model != homePluginModel {
+					if group.CredentialID != auth.ID || group.Model != homePluginModel {
 						t.Errorf("unexpected release group: %+v", group)
 					}
 					releases++
@@ -175,11 +175,11 @@ func TestHomeExecutorDispatchLifecycleRejections(t *testing.T) {
 				var errExecute error
 				switch operation {
 				case "execute":
-					_, errExecute = manager.Execute(ctx, []string{"home"}, req, opts)
+					_, errExecute = manager.Execute(t.Context(), []string{"home"}, req, opts)
 				case "stream":
-					_, errExecute = manager.ExecuteStream(ctx, []string{"home"}, req, opts)
+					_, errExecute = manager.ExecuteStream(t.Context(), []string{"home"}, req, opts)
 				case "count":
-					_, errExecute = manager.ExecuteCount(ctx, []string{"home"}, req, opts)
+					_, errExecute = manager.ExecuteCount(t.Context(), []string{"home"}, req, opts)
 				}
 				assertHomeExecutorUnavailable(t, errExecute)
 				var wantOldCalls int32
@@ -203,7 +203,7 @@ func TestHomeExecutorDispatchLifecycleRejections(t *testing.T) {
 					if record.Provider == t.Name() {
 						break
 					}
-					if record.TraceID == t.Name() && record.AuthID == homePluginAuth {
+					if record.AuthID == auth.ID {
 						t.Errorf("unexpected account usage from lifecycle rejection: %+v", record)
 					}
 				}

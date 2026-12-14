@@ -171,6 +171,7 @@ retain the corresponding business operation's fields.
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
+| `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |
@@ -197,6 +198,16 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
+`openapi`. Invalid types and nested alias patches are rejected before saving
+the credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models`, plugin defaults and global rules can still apply.
 
 ## OAuth
 
@@ -324,6 +335,40 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 The v0 callback and credential-list contracts are unchanged. SIWC activation,
 unbinding, and standalone SIWC credential creation are not separate management
 operations in this release.
+
+## Session affinity release
+
+Release session-affinity bindings without restarting the server or interrupting
+in-flight requests:
+
+- Release one session:
+  ```http
+  DELETE /v8/management/routing/session-affinity?session_id=<session_id>
+  Authorization: Bearer <management-key>
+  ```
+- Release every binding held by one credential (by `auth_index` or `name`):
+  ```http
+  DELETE /v8/management/routing/session-affinity?auth_index=<auth_index>
+  Authorization: Bearer <management-key>
+  ```
+  ```http
+  DELETE /v8/management/routing/session-affinity?name=<credential_name>
+  Authorization: Bearer <management-key>
+  ```
+
+Parameter rules and response semantics:
+
+- `session_id` and credential selectors (`auth_index` / `name`) are mutually
+  exclusive. Passing neither or both returns `400 Bad Request`.
+- In credential mode, an unknown credential returns `404 Not Found`.
+- Releasing a session (or credential) with no active bindings is idempotent and
+  returns `200 OK` with `"removed": 0`.
+- When `routing.session-affinity` is disabled, the endpoint returns `200 OK`
+  with `"active": false` and `"removed": 0` (credential lookup still validates
+  that the target exists).
+- Requests already in flight are unaffected and cannot restore a released
+  binding; subsequent requests for released sessions re-select under current
+  priorities.
 
 ## v0 compatibility
 

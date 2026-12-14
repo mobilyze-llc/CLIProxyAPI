@@ -53,13 +53,6 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		return &config, nil
 	}
 
-	// Codex sends Persistent as "disabled" on the wire.
-	if config.Mode == ModeLevel && !fromSuffix && isResponsesFormat(fromFormat) && toFormat == "codex" &&
-		strings.EqualFold(strings.TrimSpace(string(config.Level)), "disabled") && HasLevel(support.Modes, "persistent") {
-		config.Level = "disabled"
-		return &config, nil
-	}
-
 	// allowClampUnsupported determines whether to clamp unsupported levels instead of returning an error.
 	// This applies when crossing provider families (e.g., openai→gemini, claude→gemini) and the target
 	// model supports discrete levels. Same-family explicit levels require strict validation.
@@ -91,6 +84,17 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	// are clamped instead of rejected to improve interoperability.
 	strictBudget := !userDefined && !fromSuffix && fromFormat != "" && sameFamily && !modelFamilyMismatch
 	originalMode := config.Mode
+	if config.Mode == ModeLevel {
+		normalizedLevel := ThinkingLevel(strings.ToLower(strings.TrimSpace(string(config.Level))))
+		// Codex sends Persistent as "disabled" on the wire, not as a ranked level or ModeNone.
+		if normalizedLevel == "disabled" && !fromSuffix && isResponsesFormat(fromFormat) && toFormat == "codex" && HasLevel(support.Modes, "persistent") {
+			config.Level = normalizedLevel
+			return &config, nil
+		}
+		if !userDefined || normalizedLevel == LevelNone || normalizedLevel == LevelAuto {
+			config.Level = normalizedLevel
+		}
+	}
 
 	switch capability {
 	case CapabilityBudgetOnly:
