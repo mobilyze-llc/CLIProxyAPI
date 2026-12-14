@@ -30,10 +30,10 @@ const catalog = `{"providers":[
 {"instanceId":"c","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"c@sentinel.test"},"models":[{"slug":"gemini-x"}]}]}`
 
 type command struct {
-	Type, CommandID, MessageID, ThreadID, ManualContinuationOfRunID, Text string
-	Attachments                                                           []string
-	DispatchMode                                                          struct{ Type string }
-	ModelSelection                                                        selection
+	Type, CommandID, MessageID, ThreadID, CreatedBy, CreationSource, ManualContinuationOfRunID, Text string
+	Attachments                                                                                      []string
+	DispatchMode                                                                                     struct{ Type string }
+	ModelSelection                                                                                   selection
 }
 
 type fixture struct {
@@ -211,7 +211,7 @@ func (f *fixture) handle(raw []byte) {
 		answer = `{"threads":[` + historical + "," + f.shell + `]}`
 	case "orchestration.dispatchCommand":
 		var cmd command
-		if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.Type != "message.dispatch" || cmd.Text != "" || cmd.Attachments == nil || cmd.DispatchMode.Type != "start_immediately" || cmd.ThreadID != "thread" || string(cmd.ModelSelection.Options) != `{"z":false,"a":1}` {
+		if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.Type != "message.dispatch" || cmd.CreatedBy != "user" || cmd.CreationSource != "web" || cmd.Text != "Continue where you left off." || cmd.Attachments == nil || cmd.DispatchMode.Type != "start_immediately" || cmd.ThreadID != "thread" || string(cmd.ModelSelection.Options) != `{"z":false,"a":1}` {
 			f.t.Error("wrong continuation")
 		}
 		if e := openJournal(f.cfg.StateDir).lookup("bee", "thread"); e.Intents[cmd.ManualContinuationOfRunID].CommandID != cmd.CommandID {

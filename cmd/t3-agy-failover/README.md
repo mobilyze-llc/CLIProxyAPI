@@ -25,14 +25,14 @@ Copy only the bearer token into the corresponding token file on the controller o
 {
   "healthAddr": "127.0.0.1:8322",
   "poolUrl": "http://127.0.0.1:8321",
-  "stateDir": "/home/ericlitman/.local/state/t3-agy-failover",
+  "stateDir": "/home/user/.local/state/t3-agy-failover",
   "hosts": [{
-    "name": "bee101",
-    "baseUrl": "http://bee101.tail062eee.ts.net:3773",
-    "tokenFile": "tokens/bee101",
+    "name": "host1",
+    "baseUrl": "http://host1.example.ts.net:3773",
+    "tokenFile": "tokens/host1",
     "accounts": [
-      {"instanceId": "antigravity_helium", "email": "helium@example.org"},
-      {"instanceId": "antigravity_clawdilize", "email": "clawdilize@example.org"}
+      {"instanceId": "antigravity_first", "email": "first@example.org"},
+      {"instanceId": "antigravity_second", "email": "second@example.org"}
     ]
   }],
   "modelFamilies": {"optional-opaque-slug": "gemini"}
@@ -42,7 +42,7 @@ Copy only the bearer token into the corresponding token file on the controller o
 Relative token and state paths resolve from the config directory. Use `--config` or `T3_AGY_FAILOVER_CONFIG` to change the config path. The controller creates its state directory with mode `0700`. Use a separate directory for each controller.
 
 ```sh
-chmod 0600 $HOME/.config/t3-agy-failover/config.json $HOME/.config/t3-agy-failover/tokens/bee101
+chmod 0600 $HOME/.config/t3-agy-failover/config.json $HOME/.config/t3-agy-failover/tokens/host1
 systemctl --user daemon-reload
 systemctl --user enable --now t3-agy-failover.service
 curl -i http://127.0.0.1:8322/health

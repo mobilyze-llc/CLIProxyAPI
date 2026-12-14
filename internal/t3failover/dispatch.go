@@ -238,20 +238,34 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 		return
 	}
 	cmd := struct {
-		Type        string          `json:"type"`
-		CommandID   string          `json:"commandId"`
-		MessageID   string          `json:"messageId"`
-		ThreadID    string          `json:"threadId"`
-		Source      string          `json:"manualContinuationOfRunId"`
-		Text        string          `json:"text"`
-		Attachments []string        `json:"attachments"`
-		Model       json.RawMessage `json:"modelSelection"`
-		Mode        struct {
+		Type           string          `json:"type"`
+		CommandID      string          `json:"commandId"`
+		MessageID      string          `json:"messageId"`
+		ThreadID       string          `json:"threadId"`
+		CreatedBy      string          `json:"createdBy"`
+		CreationSource string          `json:"creationSource"`
+		Source         string          `json:"manualContinuationOfRunId"`
+		Text           string          `json:"text"`
+		Attachments    []string        `json:"attachments"`
+		Model          json.RawMessage `json:"modelSelection"`
+		Mode           struct {
 			Type string `json:"type"`
 		} `json:"dispatchMode"`
-	}{Type: "message.dispatch", CommandID: i.CommandID, MessageID: i.MessageID, ThreadID: t.ID, Source: r.ID, Attachments: []string{}, Model: i.ModelSelectionRaw}
+	}{
+		Type:           "message.dispatch",
+		CommandID:      i.CommandID,
+		MessageID:      i.MessageID,
+		ThreadID:       t.ID,
+		CreatedBy:      "user",
+		CreationSource: "web",
+		Source:         r.ID,
+		Text:           "Continue where you left off.",
+		Attachments:    []string{},
+		Model:          i.ModelSelectionRaw,
+	}
 	cmd.Mode.Type = "start_immediately"
 	if s.call(ctx, "orchestration.dispatchCommand", cmd, nil) != nil {
+		s.record(s.Name, "dispatch_failed")
 		return
 	}
 	i.State = "dispatched"
