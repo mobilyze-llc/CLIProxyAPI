@@ -1115,7 +1115,6 @@ func TestPluginOAuthLoginWithJSONIDAndEmptyFileNameUpdatesExistingFile(t *testin
 	const bareID = "350086000118450207"
 	const wantFileName = bareID + ".json"
 
-	// Seed an existing .json file with custom metadata to verify re-login merges it.
 	wantPath := filepath.Join(authDir, wantFileName)
 	if errWrite := os.WriteFile(wantPath, []byte(`{"type":"xiaoyiwork","access_token":"old-tok","proxy_url":"http://127.0.0.1:8888"}`), 0o600); errWrite != nil {
 		t.Fatalf("seed existing auth file: %v", errWrite)

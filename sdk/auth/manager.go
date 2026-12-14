@@ -115,12 +115,17 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {
-			targetFile := strings.TrimSpace(record.FileName)
-			if targetFile == "" {
-				targetFile = strings.TrimSpace(record.ID)
+			fullPath := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+			if fullPath == "" {
+				fullPath = strings.TrimSpace(record.FileName)
+				if fullPath == "" {
+					fullPath = strings.TrimSpace(record.ID)
+				}
+				if fullPath != "" && !filepath.IsAbs(fullPath) {
+					fullPath = filepath.Join(cfg.AuthDir, fullPath)
+				}
 			}
-			if targetFile != "" {
-				fullPath := filepath.Join(cfg.AuthDir, targetFile)
+			if fullPath != "" {
 				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
 					var existingMap map[string]any
 					if errUnmarshal := json.Unmarshal(raw, &existingMap); errUnmarshal == nil && len(existingMap) > 0 {

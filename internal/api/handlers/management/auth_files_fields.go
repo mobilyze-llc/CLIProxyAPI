@@ -444,24 +444,9 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 	}
 	var existingMap map[string]any
 
-	if cfg := h.configSnapshot(); cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
-		fullPath := ""
-		if record.Attributes != nil {
-			fullPath = strings.TrimSpace(record.Attributes[coreauth.AttributePath])
-		}
-		if fullPath == "" {
-			targetFile := strings.TrimSpace(record.FileName)
-			if targetFile == "" {
-				targetFile = strings.TrimSpace(record.ID)
-			}
-			if targetFile != "" {
-				fullPath = filepath.Join(cfg.AuthDir, targetFile)
-			}
-		}
-		if fullPath != "" {
-			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-				_ = json.Unmarshal(raw, &existingMap)
-			}
+	if fullPath := h.authRecordPath(record); fullPath != "" {
+		if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &existingMap)
 		}
 	}
 
@@ -574,11 +559,7 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 		}
 	} else {
 		if binding != "" {
-			path := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
-			if cfg := h.configSnapshot(); path == "" && cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
-				path = filepath.Join(cfg.AuthDir, record.FileName)
-			}
-			if path != "" {
+			if path := h.authRecordPath(record); path != "" {
 				if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
 					return "", errOwner
 				}

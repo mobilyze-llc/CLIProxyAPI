@@ -1922,7 +1922,7 @@ type savedPluginRecordRollback struct {
 	record             *coreauth.Auth
 }
 
-func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
+func (h *Handler) authRecordPath(record *coreauth.Auth) string {
 	if h == nil || record == nil {
 		return ""
 	}
@@ -1952,7 +1952,7 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 	rollbacks := make([]savedPluginRecordRollback, 0, len(records))
 	for _, record := range records {
 		var rb savedPluginRecordRollback
-		candidatePath := h.candidatePluginRecordPath(record)
+		candidatePath := h.authRecordPath(record)
 		if candidatePath != "" {
 			prevBytes, errRead := os.ReadFile(candidatePath)
 			if errRead == nil {

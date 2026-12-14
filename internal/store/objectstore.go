@@ -307,7 +307,7 @@ func (s *ObjectTokenStore) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("object store: id is empty")
 	}
-	path, err := s.resolveDeletePath(id)
+	path, err := s.resolveMirrorPath(id)
 	if err != nil {
 		return err
 	}
@@ -593,40 +593,28 @@ func (s *ObjectTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, err
 	if auth == nil {
 		return "", fmt.Errorf("object store: auth is nil")
 	}
-	if auth.Attributes != nil {
-		if path := strings.TrimSpace(auth.Attributes["path"]); path != "" {
-			if filepath.IsAbs(path) {
-				return path, nil
-			}
-			return filepath.Join(s.authDir, path), nil
-		}
+	if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+		return s.resolveMirrorPath(path)
 	}
-	fileName := strings.TrimSpace(auth.FileName)
-	if fileName == "" {
-		fileName = strings.TrimSpace(auth.ID)
+	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+		return s.resolveMirrorPath(fileName)
 	}
-	if fileName == "" {
-		return "", fmt.Errorf("object store: auth %s missing filename", auth.ID)
-	}
-	return filepath.Join(s.authDir, fileName), nil
+	return s.resolveMirrorPath(strings.TrimSpace(auth.ID))
 }
 
-func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return "", fmt.Errorf("object store: id is empty")
+func (s *ObjectTokenStore) resolveMirrorPath(name string) (string, error) {
+	rel := filepath.FromSlash(name)
+	if filepath.IsAbs(rel) {
+		var err error
+		rel, err = filepath.Rel(s.authDir, rel)
+		if err != nil {
+			return "", fmt.Errorf("object store: resolve auth path: %w", err)
+		}
 	}
-	// Absolute paths are honored as-is; callers must ensure they point inside the mirror.
-	if filepath.IsAbs(id) {
-		return id, nil
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." {
+		return "", fmt.Errorf("object store: invalid auth identifier %s", name)
 	}
-	// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
-	// Normalize separators and guard against path traversal.
-	clean := filepath.Clean(filepath.FromSlash(id))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("object store: invalid auth identifier %s", id)
-	}
-	return filepath.Join(s.authDir, clean), nil
+	return filepath.Join(s.authDir, rel), nil
 }
 
 func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {

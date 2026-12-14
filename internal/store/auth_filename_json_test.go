@@ -144,7 +144,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			t.Fatal(errMkdir)
 		}
 
-		// 1. An explicit .json save leaves another account's extensionless file in place.
 		legacyPath := filepath.Join(authDir, bareID)
 		if errWrite := os.WriteFile(legacyPath, []byte(otherAccount), 0o600); errWrite != nil {
 			t.Fatal(errWrite)
@@ -162,7 +161,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			t.Fatalf("extensionless file = %q, %v, want unchanged", raw, errRead)
 		}
 
-		// 2. Delete(bareID) and its retry remove only bareID.
 		for attempt := range 2 {
 			if errDel := gitStore.Delete(context.Background(), bareID); errDel != nil {
 				t.Fatalf("Delete(bareID) attempt %d error = %v", attempt, errDel)
@@ -175,7 +173,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			}
 		}
 
-		// 3. Absolute bare ID Save + Delete symmetry.
 		absBareID := filepath.Join(authDir, "abs-123")
 		absRec := &cliproxyauth.Auth{
 			ID:       absBareID,
@@ -219,7 +216,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			},
 		}
 
-		// 1. An explicit .json save leaves another account's local file and row in place.
 		legacyPath := filepath.Join(authDir, bareID)
 		if errWrite := os.WriteFile(legacyPath, []byte(otherAccount), 0o600); errWrite != nil {
 			t.Fatal(errWrite)
@@ -243,7 +239,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			t.Fatalf("extensionless local file = %q, %v, want unchanged", raw, errRead)
 		}
 
-		// 2. Delete(bareID) and its retry remove only bareID.
 		for attempt := range 2 {
 			if errDel := pgStore.Delete(context.Background(), bareID); errDel != nil {
 				t.Fatalf("Delete(bareID) attempt %d error = %v", attempt, errDel)
@@ -259,7 +254,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			}
 		}
 
-		// 3. Absolute bare ID Save + Delete symmetry.
 		absBareID := filepath.Join(authDir, "abs-123")
 		absRec := &cliproxyauth.Auth{
 			ID:       absBareID,
@@ -280,7 +274,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			t.Fatalf("abs-123 local file should be deleted, stat err=%v", errStat)
 		}
 
-		// 4. A DB-only extensionless row survives an explicit .json save.
 		dbOnlyRec := &cliproxyauth.Auth{
 			ID:       "db-only-456",
 			FileName: "db-only-456.json",
@@ -319,7 +312,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			},
 		}
 
-		// 1. An explicit .json save leaves another account's local file and remote object in place.
 		legacyPath := filepath.Join(authDir, bareID)
 		if errWrite := os.WriteFile(legacyPath, []byte(otherAccount), 0o600); errWrite != nil {
 			t.Fatal(errWrite)
@@ -343,7 +335,6 @@ func TestStoresKeepExtensionlessCredentialsAndDeleteExactNames(t *testing.T) {
 			t.Fatalf("extensionless local file = %q, %v, want unchanged", raw, errRead)
 		}
 
-		// 2. Delete(bareID) and its retry remove only bareID locally and remotely.
 		for attempt := range 2 {
 			if errDel := objStore.Delete(context.Background(), bareID); errDel != nil {
 				t.Fatalf("ObjectTokenStore.Delete(bareID) attempt %d error: %v", attempt, errDel)
