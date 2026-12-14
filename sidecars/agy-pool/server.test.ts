@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { type IncomingMessage, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +24,7 @@ let pool: Awaited<ReturnType<typeof startPool>>;
 
 type Call = { method: string; sessionId?: string; settled: Promise<unknown> };
 const calls: Call[] = [];
+const servers: { name: string; url: string }[] = [];
 const callWaiters: (() => void)[] = [];
 let setModelGate: Promise<void> | undefined;
 
@@ -44,6 +45,9 @@ before(async () => {
     assert.ok(worker);
     const call = worker.call.bind(worker);
     worker.call = (method, params) => {
+      if (method === 'session/new' && Array.isArray(params.mcpServers)) {
+        for (const server of params.mcpServers) servers.push(server as { name: string; url: string });
+      }
       const gate = method === 'session/set_model' ? setModelGate : undefined;
       const pending = gate === undefined ? call(method, params) : gate.then(() => call(method, params));
       record(method, params, pending);
@@ -58,7 +62,10 @@ before(async () => {
   }
 });
 
-after(() => pool.close());
+after(async () => {
+  await pool.close();
+  await rm(profilesDir, { recursive: true, force: true });
+});
 
 async function called(method: string, since: number, count = 1): Promise<Call[]> {
   for (;;) {
@@ -78,7 +85,8 @@ type Logged = {
   pid: number;
   id?: unknown;
   method?: string;
-  params?: { sessionId?: string; modelId?: string; prompt?: { text?: string }[] };
+  tools?: { name: string; description: string; inputSchema: Record<string, any> }[];
+  params?: { cwd?: string; mcpServers?: object[]; sessionId?: string; modelId?: string; prompt?: { text?: string }[] };
   result?: { outcome?: { optionId?: string } };
 };
 
@@ -771,7 +779,10 @@ describe('GET /usage', () => {
     );
   });
 
-  after(() => usagePool.close());
+  after(async () => {
+    await usagePool.close();
+    await rm(usageDir, { recursive: true, force: true });
+  });
 
   const expireCache = () => {
     clock += 30_000;
@@ -1095,18 +1106,20 @@ describe('GET /usage', () => {
     assert.match((await response.json()).error.message, /^generate_image produced no image: stopReason=end_turn\n/u);
   });
 
-  const postText = (text: string) =>
+  const postText = (text: string, tools?: object[]) =>
     fetch(`http://127.0.0.1:${usagePool.port}/v1beta/models/gemini-4-neon:generateContent`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-agy-account': other },
-      body: JSON.stringify(user({ text })),
+      body: JSON.stringify({ ...user({ text }), tools }),
     });
 
   test('takes the retry delay of a delay-free in-band quota notice from an exhausted Gemini bucket', async () => {
     clock = Date.parse('2026-12-06T09:10:42Z');
     await fixture('helium', { stdout: envelope(weeklyGroups(0, 1)) });
-    const response = await postText('INBANDBARE');
-    assert.equal(await quotaReply(response, '161624', [retryInfo('161624s')]), '⚠ Individual quota reached.');
+    for (const tools of [undefined, [{ functionDeclarations: [{ name: 'lookup' }] }]]) {
+      const response = await postText('INBANDBARE', tools);
+      assert.equal(await quotaReply(response, '161624', [retryInfo('161624s')]), '⚠ Individual quota reached.');
+    }
   });
 
   test('returns 429 without a retry delay for a delay-free in-band quota notice when usage gives none', async () => {
@@ -1124,4 +1137,669 @@ describe('GET /usage', () => {
     assert.equal(response.status, 200);
     assert.equal((await response.json()).candidates[0].finishReason, 'IMAGE_SAFETY');
   });
+});
+
+const t3 = [
+  {
+    name: 'read_file',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        ByteOffset: { type: 'INTEGER' },
+        EndLine: { type: 'INTEGER' },
+        Path: { type: 'STRING' },
+        StartLine: { type: 'INTEGER' },
+      },
+      required: ['Path'],
+    },
+  },
+  {
+    name: 'run_command',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        BypassSandbox: { type: 'BOOLEAN' },
+        CommandLine: { type: 'STRING' },
+        IsDaemon: { type: 'BOOLEAN' },
+        NotificationTimeoutSeconds: { type: 'INTEGER' },
+        WaitMsBeforeAsync: { type: 'INTEGER' },
+        toolSummary: { type: 'STRING' },
+      },
+      required: ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync'],
+    },
+  },
+  {
+    name: 'manage_task',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Action: { type: 'STRING', enum: ['list', 'kill', 'status', 'send_input'] },
+        Input: { type: 'STRING' },
+        TaskId: { type: 'STRING' },
+      },
+      required: ['Action'],
+    },
+  },
+  {
+    name: 'update_steps',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        steps: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              status: { type: 'STRING', enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+              title: { type: 'STRING' },
+            },
+            required: ['title', 'status'],
+          },
+          maxItems: '12',
+        },
+      },
+      required: ['steps'],
+    },
+  },
+  {
+    name: 'send_message',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Message: { type: 'STRING', minLength: '1' },
+        Recipient: { type: 'STRING', minLength: '1' },
+      },
+      required: ['Recipient', 'Message'],
+    },
+  },
+  {
+    name: 'schedule',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        CronExpression: { type: 'STRING' },
+        DurationSeconds: { type: 'INTEGER' },
+        ExactTiming: { type: 'BOOLEAN' },
+        IsDaemon: { type: 'BOOLEAN' },
+        MaxIterations: { type: 'INTEGER' },
+        Prompt: { type: 'STRING' },
+        TimerCondition: { type: 'STRING' },
+      },
+      required: ['Prompt'],
+    },
+  },
+  {
+    name: 'invoke_subagent',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Model: { type: 'STRING', enum: ['inherit', 'flash_lite', 'flash', 'pro'] },
+        Prompt: { type: 'STRING' },
+        Role: { type: 'STRING' },
+        TypeName: { type: 'STRING' },
+        Workspace: { type: 'STRING' },
+      },
+      required: ['TypeName', 'Role', 'Prompt'],
+    },
+  },
+  {
+    name: 'define_subagent',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Description: { type: 'STRING', minLength: '1' },
+        EnableMCPTools: { type: 'BOOLEAN' },
+        EnableSubagentTools: { type: 'BOOLEAN' },
+        EnableWriteTools: { type: 'BOOLEAN' },
+        Name: { type: 'STRING', minLength: '1' },
+        SystemPrompt: { type: 'STRING', minLength: '1' },
+      },
+      required: ['Name', 'Description', 'SystemPrompt'],
+    },
+  },
+  {
+    name: 'manage_subagents',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Action: { type: 'STRING', enum: ['list', 'kill', 'kill_all'] },
+        ConversationIds: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['Action'],
+    },
+  },
+  {
+    name: 'write_file',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Append: { type: 'BOOLEAN' },
+        ArtifactMetadata: {
+          type: 'OBJECT',
+          properties: {
+            RequestFeedback: { type: 'BOOLEAN' },
+            Summary: { type: 'STRING' },
+            UserFacing: { type: 'BOOLEAN' },
+          },
+          required: ['Summary', 'UserFacing', 'RequestFeedback'],
+        },
+        Content: { type: 'STRING' },
+        Overwrite: { type: 'BOOLEAN' },
+        Path: { type: 'STRING', minLength: '1' },
+      },
+      required: ['Path', 'Content'],
+    },
+  },
+  {
+    name: 'edit_file',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        ArtifactMetadata: {
+          type: 'OBJECT',
+          properties: {
+            RequestFeedback: { type: 'BOOLEAN' },
+            Summary: { type: 'STRING' },
+            UserFacing: { type: 'BOOLEAN' },
+          },
+          required: ['Summary', 'UserFacing', 'RequestFeedback'],
+        },
+        Edits: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: { Replacement: { type: 'STRING' }, Target: { type: 'STRING', minLength: '1' } },
+            required: ['Target', 'Replacement'],
+          },
+        },
+        Path: { type: 'STRING', minLength: '1' },
+        Replacement: { type: 'STRING' },
+        Target: { type: 'STRING' },
+      },
+      required: ['Path'],
+    },
+  },
+  {
+    name: 'search_web',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        domain: { type: 'STRING' },
+        query: { type: 'STRING' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'run_workflow',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        Args: { type: 'OBJECT' },
+        Cwd: { type: 'STRING' },
+        Description: { type: 'STRING' },
+        Script: { type: 'STRING' },
+        ScriptPath: { type: 'STRING' },
+        WaitMsBeforeAsync: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'swarm',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['status', 'models', 'add', 'model', 'kill', 'title'] },
+        all: { type: 'BOOLEAN' },
+        brief: { type: 'STRING' },
+        fork: { type: 'STRING' },
+        model: { type: 'STRING' },
+        n: { type: 'INTEGER', minimum: 1 },
+        name: { type: 'STRING' },
+        tasks: { type: 'ARRAY', items: { type: 'STRING' } },
+        title: { type: 'STRING' },
+        workspace: { type: 'STRING', enum: ['inherit', 'share', 'branch'] },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'ask_question',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        questions: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              is_multi_select: { type: 'BOOLEAN' },
+              options: { type: 'ARRAY', items: { type: 'STRING' }, minItems: '2' },
+              question: { type: 'STRING', minLength: '1' },
+            },
+            required: ['question', 'options'],
+          },
+          minItems: '1',
+        },
+      },
+      required: ['questions'],
+    },
+  },
+];
+
+const toolRequest = (
+  plan: object | string,
+  declarations: object[] = t3,
+  mode = 'AUTO',
+  allowedFunctionNames?: string[],
+) => ({
+  ...user({ text: typeof plan === 'string' ? plan : 'MCP ' + JSON.stringify(plan) }),
+  tools: [{ functionDeclarations: declarations }],
+  toolConfig: { functionCallingConfig: { mode, allowedFunctionNames } },
+});
+
+const generate = (body: object, stream = false) =>
+  post('gemini-4-neon', stream ? 'streamGenerateContent' : 'generateContent', body);
+
+const lastTools = async () => (await logged()).findLast((entry) => entry.tools)?.tools ?? [];
+
+async function events(response: Response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  return (await response.text())
+    .trim()
+    .split('\n\n')
+    .map((line) => JSON.parse(line.slice(6)));
+}
+
+test('offers all 15 T3 functions and preserves ordered parallel calls with identical arguments in both formats', async () => {
+  const command = { CommandLine: 'echo quota', WaitMsBeforeAsync: 500, toolSummary: 'Caller summary' };
+  const read = { Path: '/a' };
+  const calls = [
+    [0, { ...read, toolSummary: 'outer' }],
+    [1, { arguments: command }],
+    [0, { Path: '/b' }],
+    [0, read],
+  ];
+  const expected = [
+    { functionCall: { name: 'read_file', args: read } },
+    { functionCall: { name: 'run_command', args: command } },
+    { functionCall: { name: 'read_file', args: { Path: '/b' } } },
+    { functionCall: { name: 'read_file', args: read } },
+  ];
+  for (const stream of [false, true]) {
+    const response = await generate(
+      {
+        ...toolRequest({ calls, reverse: true, text: 'Checking', stopReason: 'max_tokens' }, t3, 'ANY'),
+        generation_config: { thinking_config: { include_thoughts: true }, stop_sequences: ['STOP'] },
+      },
+      stream,
+    );
+    assert.equal(response.status, 200);
+    const replies = stream ? await events(response) : [await response.json()];
+    const prefix = [{ thought: true, text: 'thinking STOP' }, { text: 'Checking' }];
+    const last = replies.at(-1);
+    assert.deepEqual(last.candidates[0].content.parts, stream ? expected : [...prefix, ...expected]);
+    if (stream) assert.deepEqual(replies[0].candidates[0].content.parts, prefix);
+    assert.equal(last.candidates[0].finishReason, 'MAX_TOKENS');
+    assert.deepEqual(last.usageMetadata, {
+      promptTokenCount: 10,
+      candidatesTokenCount: 4,
+      thoughtsTokenCount: 1,
+      totalTokenCount: 15,
+    });
+    const tools = await lastTools();
+    assert.deepEqual(
+      tools.map(({ name }) => name),
+      t3.map(({ name }, i) => 'f' + i + '_' + name),
+    );
+    assert.equal(tools[3].inputSchema.properties.steps.maxItems, 12);
+    assert.equal(tools[4].inputSchema.properties.Message.minLength, 1);
+    assert.equal(tools[14].inputSchema.properties.questions.items.properties.options.minItems, 2);
+    assert.ok(tools[1].inputSchema.properties.arguments.properties.toolSummary);
+    assert.equal((await fetch(servers.at(-1)!.url)).status, 404);
+  }
+});
+
+test('maps long and colliding names exactly and filters snake_case declarations and config', async () => {
+  const name = 'a-b.' + 'z'.repeat(80);
+  const other = name.replace('-', '_');
+  const response = await generate({
+    ...user({
+      text:
+        'MCP ' +
+        JSON.stringify({
+          calls: [
+            [1, {}],
+            [0, {}],
+          ],
+        }),
+    }),
+    tools: [{ function_declarations: [{ name: 'omit' }, { name }] }, { functionDeclarations: [{ name: other }] }],
+    tool_config: { function_calling_config: { mode: 'VALIDATED', allowed_function_names: [name, other] } },
+  });
+  assert.deepEqual((await response.json()).candidates[0].content.parts, [
+    { functionCall: { name: other, args: {} } },
+    { functionCall: { name, args: {} } },
+  ]);
+  const tools = await lastTools();
+  assert.equal(tools.length, 2);
+  for (const [i, tool] of tools.entries()) {
+    assert.match(tool.name, /^f[01]_a_b_z+$/u);
+    assert.equal(('mcp_' + servers.at(-1)!.name + '_' + tool.name).length, 64);
+    assert.ok(tool.description.includes([name, other][i]));
+    assert.deepEqual(tool.inputSchema, { type: 'object', properties: {} });
+  }
+});
+
+test('rebases recursive local pointers only in schema positions and validates wrapped arguments', async () => {
+  const literal = { type: 'STRING', minLength: '1', $ref: 'example', propertyOrdering: ['type'] };
+  const schema = {
+    additionalProperties: false,
+    $defs: {
+      item: {
+        type: 'OBJECT',
+        properties: { n: { type: 'INTEGER', minimum: '1' }, next: { $ref: '#/$defs/item', nullable: true } },
+      },
+    },
+    definitions: { tag: { type: ['STRING', 'NULL'], minLength: '1', examples: [literal] } },
+    properties: {
+      root: { $ref: '#/$defs/item' },
+      tag: { $ref: '#/definitions/tag' },
+      copy: { $ref: '#/properties/tag' },
+      literal: { const: literal, default: literal, enum: [literal] },
+      amount: { type: 'NUMBER', multipleOf: '0.25', exclusiveMinimum: '0', exclusiveMaximum: '2' },
+    },
+    propertyOrdering: ['root'],
+    required: ['root', 'root'],
+  };
+  const run = (args: object) =>
+    generate(
+      toolRequest(
+        { calls: [[0, { arguments: args }]] },
+        [{ name: 'tree', parameters_json_schema: schema }],
+        'VALIDATED',
+      ),
+      true,
+    );
+  const args = { root: { n: 1, next: { next: null } }, tag: null, copy: 'ok', literal, amount: 1.25 };
+  const result = await events(await run(args));
+  assert.deepEqual(result.at(-1).candidates[0].content.parts, [{ functionCall: { name: 'tree', args } }]);
+  const inner = (await lastTools())[0].inputSchema.properties.arguments;
+  assert.deepEqual(inner.required, ['root']);
+  assert.equal(inner.propertyOrdering, undefined);
+  assert.deepEqual(inner.properties.literal, schema.properties.literal);
+  assert.deepEqual(inner.definitions.tag.examples, [literal]);
+  assert.equal(inner.properties.copy.$ref, '#/properties/arguments/properties/tag');
+  assert.equal(inner.properties.root.$ref, '#/properties/arguments/$defs/item');
+  assert.equal(inner.$defs.item.properties.next.anyOf[0].$ref, '#/properties/arguments/$defs/item');
+  for (const invalid of [
+    { root: { next: { n: 0 } } },
+    { root: {}, copy: '' },
+    { root: {}, amount: 1.3 },
+    { root: {}, extra: 1 },
+  ]) {
+    assert.equal((await run(invalid)).status, 502);
+  }
+});
+
+test('enforces root constraints inside the wrapper', async () => {
+  const schema = {
+    minProperties: '1',
+    maxProperties: '3',
+    propertyNames: { pattern: '^[a-z]+$' },
+    dependentRequired: { a: ['b'] },
+    dependentSchemas: { b: { required: ['a'] } },
+    patternProperties: { '^a': { type: 'INTEGER' } },
+    not: { required: ['z'] },
+    anyOf: [{ required: ['x'] }, { required: ['a'] }],
+  };
+  for (const args of [
+    { x: true },
+    {},
+    { a: 1 },
+    { b: true, x: 1 },
+    { a: 'bad', b: 1 },
+    { x: 1, z: 1 },
+    { x: 1, Y: 1 },
+  ]) {
+    const response = await generate(
+      toolRequest({ calls: [[0, { arguments: args }]] }, [{ name: 'root', parametersJsonSchema: schema }], 'ANY'),
+    );
+    assert.equal(response.status, args.x === true ? 200 : 502);
+  }
+});
+
+test('rejects malformed declarations, unsupported assertions, invalid modes and incompatible outputs before ACP', async () => {
+  const badSchemas = [
+    { type: 'ARRAY' },
+    { $ref: 'https://example.com' },
+    { $ref: '#/absent' },
+    { items: { $ref: '#/%xx' } },
+    { minLength: '-1' },
+    { minItems: '1.2' },
+    { maximum: 'no' },
+    { multipleOf: 0 },
+    { minimum: '1e900' },
+    { maxProperties: null },
+    { contains: {} },
+    { pattern: '[' },
+    { required: [1] },
+  ];
+  const good = { name: 'test' };
+  const base = toolRequest('hi', [good]);
+  const since = calls.length;
+  const invalid = [
+    ...badSchemas.map((parameters) => toolRequest('hi', [{ ...good, parameters }])),
+    ...['googleSearch', 'google_search', 'googleSearchRetrieval', 'codeExecution', 'urlContext', 'other'].map(
+      (key) => ({ ...base, tools: [{ ...base.tools[0], [key]: {} }] }),
+    ),
+    { ...base, tools: [{ googleSearch: {} }] },
+    { ...base, tools: [...base.tools, ...base.tools] },
+    toolRequest('hi', [{ name: '' }]),
+    toolRequest('hi', [{ name: 4 }]),
+    toolRequest('hi', [{ ...good, parameters: {}, parametersJsonSchema: {} }]),
+    toolRequest('hi', [], 'ANY'),
+    toolRequest('hi', [good], 'OTHER'),
+    toolRequest('hi', [good], 'AUTO', ['test']),
+    toolRequest('hi', [good], 'ANY', []),
+    toolRequest('hi', [good], 'VALIDATED', ['unknown']),
+    toolRequest('hi', [good], 'NONE', ['test']),
+    ...[{ responseJsonSchema: {} }, { response_schema: {} }, { responseMimeType: 'application/json' }].map(
+      (generationConfig) => ({ ...base, generationConfig }),
+    ),
+  ];
+  for (const body of invalid) assert.equal((await generate(body)).status, 400, JSON.stringify(body));
+  assert.equal((await post('gemini-3.1-flash-image', 'generateContent', base)).status, 400);
+  assert.equal(calls.length, since);
+});
+
+test('keeps history grouped with IDs and images and drops thoughts and signatures, including NONE with JSON', async () => {
+  const call = { name: 'lookup', id: 'id1', args: { q: 'quota' } };
+  const reply = { name: 'lookup', id: 'id1', response: { output: { message: 'quota 429' } } };
+  const contents = [
+    { role: 'user', parts: [{ text: 'start' }] },
+    {
+      role: 'model',
+      parts: [
+        { thought: true, text: 'private' },
+        { function_call: call, thoughtSignature: 'hidden' },
+        { thought_signature: 'hidden' },
+      ],
+    },
+    {
+      role: 'function',
+      parts: [{ function_response: { ...reply, parts: [{ inline_data: { mime_type: 'image/png', data: png } }] } }],
+    },
+    { role: 'model', parts: [{ functionCall: call }] },
+    { role: 'user', parts: [{ functionResponse: reply }, { text: 'finish' }] },
+  ];
+  const count = servers.length;
+  assert.equal((await generate({ contents })).status, 200);
+  const entries = await logged();
+  const params = entries.findLast((entry) => entry.method === 'session/new')!.params!;
+  assert.equal(params.cwd, join(profilesDir, 'elitman', 'workspace'));
+  assert.deepEqual(params.mcpServers, []);
+  const text = (value: string) => ({ type: 'text', text: value });
+  assert.deepEqual(entries.findLast((entry) => entry.method === 'session/prompt')?.params?.prompt, [
+    text('User:'),
+    text('start'),
+    text('Assistant:'),
+    text('functionCall: ' + JSON.stringify(call)),
+    text('Function:'),
+    text('functionResponse: ' + JSON.stringify(reply)),
+    { type: 'image', mimeType: 'image/png', data: png },
+    text('Assistant:'),
+    text('functionCall: ' + JSON.stringify(call)),
+    text('User:'),
+    text('functionResponse: ' + JSON.stringify(reply)),
+    text('finish'),
+  ]);
+  const json = { contents: contents.slice(3), generationConfig: { responseMimeType: 'application/json' } };
+  for (const body of [json, { ...toolRequest('ignored', t3, 'NONE'), ...json }]) {
+    assert.equal((await generate(body)).status, 200);
+  }
+  assert.equal(servers.length, count);
+  for (const turn of [
+    { role: 'model', parts: [{ functionResponse: reply }] },
+    { role: 'user', parts: [{ functionCall: call }] },
+    { role: 'function', parts: [{ text: 'no result' }] },
+    ...[{ inlineData: { mimeType: 'audio/wav', data: png } }, { fileData: { fileUri: 'test' } }].map((image) => ({
+      role: 'user',
+      parts: [{ functionResponse: { ...reply, parts: [image] } }],
+    })),
+  ])
+    assert.equal((await generate({ contents: [turn] })).status, 400);
+});
+
+test('AUTO, MODE_UNSPECIFIED and VALIDATED allow text, ANY requires a call, and invalid calls fail before SSE', async () => {
+  for (const mode of ['AUTO', 'MODE_UNSPECIFIED', 'VALIDATED']) {
+    const response = await generate(toolRequest('hi', t3, mode));
+    assert.deepEqual((await response.json()).candidates[0].content.parts, [{ text: 'Hello world' }]);
+  }
+  for (const plan of [{ text: 'no calls' }, { text: 'invalid', calls: [[0, { Path: 1 }]] }, { calls: [[1, {}]] }]) {
+    for (const mode of plan.calls ? ['ANY', 'VALIDATED'] : ['ANY']) {
+      const response = await generate(
+        {
+          ...toolRequest(plan, t3, mode),
+          generationConfig: { thinkingConfig: { includeThoughts: true } },
+        },
+        true,
+      );
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.get('content-type'), 'application/json');
+    }
+  }
+  for (const stream of [false, true]) {
+    const valid = await generate(toolRequest({ calls: [[0, { Path: '/x' }]] }, t3, 'ANY', ['read_file']), stream);
+    const reply = stream ? (await events(valid)).at(-1) : await valid.json();
+    assert.deepEqual(reply.candidates[0].content.parts, [
+      { functionCall: { name: 'read_file', args: { Path: '/x' } } },
+    ]);
+    assert.equal((await lastTools()).length, 1);
+  }
+});
+
+test('holds thoughts for quota and executor errors, redacts routes and does not stop on thoughts', async () => {
+  const generationConfig = { thinkingConfig: { includeThoughts: true }, stopSequences: ['STOP'] };
+  for (const text of ['THINK INBANDSPLIT', 'THINK ERRORUPDATE', 'THINK TOOLBOX', 'THINK SESSIONERROR']) {
+    const response = await generate({ ...toolRequest(text), generationConfig }, true);
+    const body = await response.json();
+    if (text.includes('INBAND') || text.includes('ERRORUPDATE')) {
+      assert.equal(response.status, 429);
+      assert.ok(response.headers.get('retry-after'));
+      assert.ok(body.error.details.some((entry: object) => JSON.stringify(entry).includes('RetryInfo')));
+      if (text.includes('ERRORUPDATE')) assert.ok(JSON.stringify(body).includes('QuotaFailure'));
+    } else {
+      assert.equal(response.status, 502);
+      assert.ok(!body.error.message.includes(servers.at(-1)!.url.split('/').at(-1)!));
+    }
+    assert.equal((await fetch(servers.at(-1)!.url)).status, 404);
+  }
+  const response = await generate(
+    { ...toolRequest({ text: 'okSTOPend', calls: [[0, { Path: '/x' }]] }), generationConfig },
+    true,
+  );
+  const result = await events(response);
+  assert.deepEqual(
+    result.flatMap((event) => event.candidates[0].content.parts),
+    [{ thought: true, text: 'thinking STOP' }, { text: 'ok' }],
+  );
+  assert.equal(result.at(-1).candidates[0].finishReason, 'STOP');
+});
+
+test('isolates live sessions, permits only exact allow_once and revokes a disconnected stream', async () => {
+  const since = calls.length;
+  const stream = await generate(toolRequest('SLOW'), true);
+  const server = servers.at(-1)!;
+  try {
+    assert.equal((await fetch(server.url)).status, 405);
+    const discover = await fetch(server.url, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'server/discover', id: 7 }),
+    });
+    assert.equal((await discover.json()).error.code, -32601);
+    const response = await generate(toolRequest({ probePermissions: true, calls: [[0, {}]] }, [{ name: 'other' }]));
+    assert.deepEqual((await response.json()).candidates[0].content.parts, [
+      { functionCall: { name: 'other', args: {} } },
+    ]);
+    assert.notEqual(servers.at(-1)!.name, server.name);
+    const options = (await logged())
+      .filter((entry) => entry.result?.outcome)
+      .slice(-10)
+      .map((entry) => entry.result?.outcome?.optionId);
+    assert.deepEqual(options, [...Array(7).fill('reject-once'), undefined, 'reject-once', 'allow-once']);
+    assert.equal((await fetch(server.url)).status, 405);
+  } finally {
+    await stream.body?.cancel();
+    await called('session/cancel', since);
+    assert.equal((await fetch(server.url)).status, 404);
+  }
+});
+
+test('clears a read-only MCP cache, revokes routes on worker exit and pool close, and restarts cleanly', async () => {
+  const home = join(profilesDir, 'restart');
+  const mcp = join(home, '.gemini', 'antigravity-cli', 'mcp');
+  await mkdir(join(mcp, 'stale'), { recursive: true });
+  await chmod(mcp, 0o555);
+  const local = await startPool({
+    port: 0,
+    bin: fileURLToPath(new URL('./fake-acp.mjs', import.meta.url)),
+    profilesDir,
+    accounts: new Map([[email, 'restart']]),
+  });
+  const worker = local.workers.get(email)!;
+  const stream = () =>
+    fetch('http://127.0.0.1:' + local.port + '/v1beta/models/gemini-4-neon:streamGenerateContent', {
+      method: 'POST',
+      headers: { 'x-agy-account': email },
+      body: JSON.stringify(toolRequest('SLOW')),
+    });
+  try {
+    assert.deepEqual(await readdir(mcp), []);
+    assert.equal((await stat(mcp)).mode & 0o777, 0o555);
+    assert.ok(!existsSync(join(home, 'workspace', '.agents', 'hooks.json')));
+    const first = await stream();
+    const [path] = worker.sessions.keys();
+    const log = (await readFile(join(home, 'acp.log'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const started = new Promise<void>((resolve) => {
+      const start = worker.start.bind(worker);
+      worker.start = () => {
+        start();
+        worker.ready.then(resolve);
+      };
+    });
+    process.kill(log.find((entry) => entry.method === 'session/prompt').pid, 'SIGTERM');
+    await assert.rejects(first.text());
+    await started;
+    assert.equal((await fetch('http://127.0.0.1:' + local.port + path)).status, 404);
+    assert.equal((await stream()).status, 200);
+    assert.equal(worker.sessions.size, 1);
+  } finally {
+    await local.close();
+  }
+  assert.equal(worker.sessions.size, 0);
 });
