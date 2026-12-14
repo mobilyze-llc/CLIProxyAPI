@@ -372,7 +372,7 @@ func refreshVerifiedLegacyAntigravityEntry(
 	}
 
 	for _, dir := range resolveAntigravityLocalDirs(store, cfg) {
-		diskPath := filepath.Join(dir, coreauth.EnsureAuthJSONFileName(name))
+		diskPath := filepath.Join(dir, name)
 		diskMetadata, errRead := antigravity.ReadLoginCredentialFile(diskPath)
 		if errRead != nil {
 			return nil, nil, errAntigravityLoginRecovery
@@ -420,7 +420,7 @@ func refreshVerifiedBoundAntigravityEntry(
 		return applyAntigravityDiskMetadata(entry, latestMetadata), snapshotJSON, nil
 	}
 	for _, dir := range resolveAntigravityLocalDirs(store, cfg) {
-		diskPath := filepath.Join(dir, coreauth.EnsureAuthJSONFileName(name))
+		diskPath := filepath.Join(dir, name)
 		diskMetadata, errRead := antigravity.ReadLoginCredentialFile(diskPath)
 		if errRead != nil {
 			return nil, nil, errAntigravityLoginRecovery
@@ -485,9 +485,9 @@ func checkAntigravityNonFileStoreTarget(ctx context.Context, store coreauth.Stor
 	if binding == "" {
 		return errAntigravityLoginRecovery
 	}
-	fileName := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
+	fileName := strings.TrimSpace(record.FileName)
 	if fileName == "" {
-		fileName = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
+		fileName = strings.TrimSpace(record.ID)
 	}
 	paths := make([]string, 0, 3)
 	addPath := func(candidate string) {

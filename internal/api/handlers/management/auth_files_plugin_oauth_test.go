@@ -1107,7 +1107,7 @@ func TestListPluginsExposesOAuthProviderEntriesWithFallbackAndSanitization(t *te
 	}
 }
 
-func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
+func TestPluginOAuthLoginWithJSONIDAndEmptyFileNameUpdatesExistingFile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	authDir := t.TempDir()
 	pluginsDir := t.TempDir()
@@ -1115,8 +1115,7 @@ func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
 	const bareID = "350086000118450207"
 	const wantFileName = bareID + ".json"
 
-	// Seed an existing canonical .json file with custom metadata to verify re-login
-	// merges metadata from the .json path instead of looking up an extensionless file.
+	// Seed an existing .json file with custom metadata to verify re-login merges it.
 	wantPath := filepath.Join(authDir, wantFileName)
 	if errWrite := os.WriteFile(wantPath, []byte(`{"type":"xiaoyiwork","access_token":"old-tok","proxy_url":"http://127.0.0.1:8888"}`), 0o600); errWrite != nil {
 		t.Fatalf("seed existing auth file: %v", errWrite)
@@ -1142,7 +1141,7 @@ func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
 						Status: pluginapi.AuthLoginStatusSuccess,
 						Auth: pluginapi.AuthData{
 							Provider:    "xiaoyiwork",
-							ID:          bareID,
+							ID:          wantFileName,
 							FileName:    "",
 							StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"new-tok"}`),
 							Metadata:    map[string]any{"type": "xiaoyiwork", "access_token": "new-tok"},
@@ -1223,7 +1222,7 @@ func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
 	}
 }
 
-func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensionless(t *testing.T) {
+func TestPluginOAuthLoginRefusesExtensionlessIDAndKeepsExistingCredentials(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	authDir := t.TempDir()
 	pluginsDir := t.TempDir()
@@ -1231,15 +1230,14 @@ func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensio
 	const bareID = "350086000118450207"
 	const canonicalName = "xiaoyiwork-" + bareID + ".json"
 
-	// Simulate both pre-existing states from Issue #8725:
-	// 1) The plugin itself already wrote xiaoyiwork-<uid>.json without user custom proxy_url.
-	// 2) An older host version left an extensionless <uid> file holding user custom proxy_url.
+	const canonicalJSON = `{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"plugin-tok","note":"canonical-note"}`
+	const legacyJSON = `{"type":"xiaoyiwork","access_token":"stale-legacy","proxy_url":"http://127.0.0.1:9999","note":"legacy-note"}`
 	canonicalPath := filepath.Join(authDir, canonicalName)
-	if errWrite := os.WriteFile(canonicalPath, []byte(`{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"plugin-tok","note":"canonical-note"}`), 0o600); errWrite != nil {
+	if errWrite := os.WriteFile(canonicalPath, []byte(canonicalJSON), 0o600); errWrite != nil {
 		t.Fatalf("seed canonical plugin file: %v", errWrite)
 	}
 	legacyPath := filepath.Join(authDir, bareID)
-	if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"stale-legacy","proxy_url":"http://127.0.0.1:9999","note":"legacy-note"}`), 0o600); errWrite != nil {
+	if errWrite := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); errWrite != nil {
 		t.Fatalf("seed legacy extensionless file: %v", errWrite)
 	}
 
@@ -1291,7 +1289,6 @@ func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensio
 	router := gin.New()
 	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
 	router.GET("/v8/management/get-auth-status", h.GetAuthStatus)
-	router.GET("/v8/management/auth-files", h.ListAuthFiles)
 
 	startRec := httptest.NewRecorder()
 	router.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=xiaoyiwork", nil))
@@ -1307,46 +1304,28 @@ func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensio
 
 	pollRec := httptest.NewRecorder()
 	router.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/v8/management/get-auth-status?state="+startBody.State, nil))
-	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"ok"`) {
-		t.Fatalf("GetAuthStatus status=%d body=%s, want ok", pollRec.Code, pollRec.Body.String())
+	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"error"`) || !strings.Contains(pollRec.Body.String(), ".json") {
+		t.Fatalf("GetAuthStatus status=%d body=%s, want refusal naming .json", pollRec.Code, pollRec.Body.String())
 	}
 
-	// Only xiaoyiwork-<uid>.json should remain on disk; no duplicate <uid>.json or stale <uid>.
 	entries, errReadDir := os.ReadDir(authDir)
 	if errReadDir != nil {
 		t.Fatalf("ReadDir: %v", errReadDir)
 	}
-	if len(entries) != 1 || entries[0].Name() != canonicalName {
+	if len(entries) != 2 {
 		names := make([]string, 0, len(entries))
 		for _, entry := range entries {
 			names = append(names, entry.Name())
 		}
-		t.Fatalf("authDir entries = %v, want only [%s]", names, canonicalName)
+		t.Fatalf("authDir entries = %v, want only [%s %s]", names, bareID, canonicalName)
 	}
-	rawSaved, errRead := os.ReadFile(canonicalPath)
-	if errRead != nil {
-		t.Fatalf("read canonical file: %v", errRead)
+	for path, want := range map[string]string{canonicalPath: canonicalJSON, legacyPath: legacyJSON} {
+		if raw, errRead := os.ReadFile(path); errRead != nil || string(raw) != want {
+			t.Fatalf("credential %s = %q, %v, want unchanged", path, raw, errRead)
+		}
 	}
-	if !strings.Contains(string(rawSaved), `"access_token":"fresh-tok"`) || !strings.Contains(string(rawSaved), `"proxy_url":"http://127.0.0.1:9999"`) || !strings.Contains(string(rawSaved), `"note":"canonical-note"`) {
-		t.Fatalf("canonical file = %s, want fresh token, preserved legacy proxy_url, and canonical note precedence", string(rawSaved))
-	}
-
-	listRec := httptest.NewRecorder()
-	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v8/management/auth-files", nil))
-	if listRec.Code != http.StatusOK {
-		t.Fatalf("ListAuthFiles status=%d body=%s", listRec.Code, listRec.Body.String())
-	}
-	var listBody struct {
-		Files []struct {
-			Name string `json:"name"`
-			Path string `json:"path"`
-		} `json:"files"`
-	}
-	if errUnmarshal := json.Unmarshal(listRec.Body.Bytes(), &listBody); errUnmarshal != nil {
-		t.Fatalf("decode auth-files list: %v", errUnmarshal)
-	}
-	if len(listBody.Files) != 1 || listBody.Files[0].Name != canonicalName || listBody.Files[0].Path != canonicalPath {
-		t.Fatalf("auth-files list = %#v, want single entry name=%q path=%q", listBody.Files, canonicalName, canonicalPath)
+	if len(manager.List()) != 0 {
+		t.Fatalf("runtime auths = %d, want none after refused login", len(manager.List()))
 	}
 }
 

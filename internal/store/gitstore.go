@@ -321,7 +321,6 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -341,9 +340,6 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 
 	if err = s.ensureRepositoryContextLocked(ctx); err != nil {
 		return "", err
-	}
-	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, s.baseDirSnapshot(), path); errInferred != nil {
-		return "", fmt.Errorf("auth filestore: %w: %s", errInferred, path)
 	}
 	relPath, errRel := s.relativeToRepo(path)
 	if errRel != nil {
@@ -402,27 +398,15 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceGit
 
-	baseDir := s.baseDirSnapshot()
-	commitPaths := []string{relPath}
-	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, baseDir, origFileName); legacyPath != "" {
-		if legacyRel, errLegacyRel := s.relativeToRepo(legacyPath); errLegacyRel == nil {
-			if errRemoveLegacy := os.Remove(legacyPath); errRemoveLegacy == nil {
-				commitPaths = append(commitPaths, legacyRel)
-			}
-		}
-	}
-
-	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
-		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, baseDir, auth.ID)
-	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
-		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
+	if strings.TrimSpace(auth.FileName) == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.baseDirSnapshot(), auth.ID)
 	}
 
 	messageID := auth.ID
 	if strings.TrimSpace(messageID) == "" {
 		messageID = filepath.Base(path)
 	}
-	if errCommit := s.commitAndPushContextLocked(ctx, fmt.Sprintf("Update auth %s", strings.TrimSpace(messageID)), commitPaths...); errCommit != nil {
+	if errCommit := s.commitAndPushContextLocked(ctx, fmt.Sprintf("Update auth %s", strings.TrimSpace(messageID)), relPath); errCommit != nil {
 		return "", errCommit
 	}
 	auth.CommitCodexRefresh()
@@ -610,14 +594,11 @@ func (s *GitTokenStore) guardWatcherAuthRemovalLocked(message string, relPaths [
 }
 
 func (s *GitTokenStore) resolveDeletePath(id string) (string, error) {
-	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
+	exactPath, _, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
 	if err != nil {
 		return "", fmt.Errorf("auth filestore: %w", err)
 	}
-	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" {
-		return exactPath, nil
-	}
-	return fallbackJSONPath, nil
+	return exactPath, nil
 }
 
 func (s *GitTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {
@@ -693,7 +674,6 @@ func (s *GitTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 		}
 	}
 	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		fileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 		if filepath.IsAbs(fileName) {
 			return fileName, nil
 		}
@@ -706,7 +686,6 @@ func (s *GitTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	id = cliproxyauth.EnsureAuthJSONFileName(id)
 	if filepath.IsAbs(id) {
 		return id, nil
 	}

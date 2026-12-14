@@ -638,30 +638,49 @@ func TestFileTokenStoreSaveReplacesAuthFileAtomically(t *testing.T) {
 	}
 }
 
-func TestFileTokenStoreSaveAppendsJSONSuffixWhenFileNameMissingOrWithoutExt(t *testing.T) {
+func TestFileTokenStoreSaveUsesSelectedFileName(t *testing.T) {
+	const otherAccount = `{"type":"xiaoyiwork","uid":"other","access_token":"other-tok"}`
 	tests := []struct {
-		name         string
-		authID       string
-		fileName     string
-		wantFileName string
+		name          string
+		authID        string
+		fileName      string
+		wantFileName  string
+		aliasFileName string
 	}{
 		{
-			name:         "empty filename falls back to id with json suffix",
-			authID:       "350086000118450207",
-			fileName:     "",
-			wantFileName: "350086000118450207.json",
+			name:          "empty filename falls back to exact id",
+			authID:        "350086000118450207",
+			fileName:      "",
+			wantFileName:  "350086000118450207",
+			aliasFileName: "350086000118450207.json",
 		},
 		{
-			name:         "extensionless filename gets json suffix",
-			authID:       "step-4dfe33e3",
-			fileName:     "step-4dfe33e3",
-			wantFileName: "step-4dfe33e3.json",
+			name:          "extensionless filename stays exact",
+			authID:        "step-4dfe33e3",
+			fileName:      "step-4dfe33e3",
+			wantFileName:  "step-4dfe33e3",
+			aliasFileName: "step-4dfe33e3.json",
 		},
 		{
-			name:         "nested empty filename falls back to id with json suffix",
-			authID:       filepath.Join("team", "step-4dfe33e3"),
-			fileName:     "",
-			wantFileName: filepath.Join("team", "step-4dfe33e3.json"),
+			name:          "nested empty filename falls back to exact id",
+			authID:        filepath.Join("team", "step-4dfe33e3"),
+			fileName:      "",
+			wantFileName:  filepath.Join("team", "step-4dfe33e3"),
+			aliasFileName: filepath.Join("team", "step-4dfe33e3.json"),
+		},
+		{
+			name:          "bare id ending in json",
+			authID:        "350086000118450207.json",
+			fileName:      "",
+			wantFileName:  "350086000118450207.json",
+			aliasFileName: "350086000118450207",
+		},
+		{
+			name:          "nested explicit json filename",
+			authID:        filepath.Join("team", "step-4dfe33e3"),
+			fileName:      filepath.Join("team", "step-4dfe33e3.json"),
+			wantFileName:  filepath.Join("team", "step-4dfe33e3.json"),
+			aliasFileName: filepath.Join("team", "step-4dfe33e3"),
 		},
 	}
 
@@ -670,6 +689,19 @@ func TestFileTokenStoreSaveAppendsJSONSuffixWhenFileNameMissingOrWithoutExt(t *t
 			baseDir := t.TempDir()
 			store := NewFileTokenStore()
 			store.SetBaseDir(baseDir)
+			aliasPath := filepath.Join(baseDir, tt.aliasFileName)
+			if errMkdir := os.MkdirAll(filepath.Dir(aliasPath), 0o700); errMkdir != nil {
+				t.Fatal(errMkdir)
+			}
+			if errWrite := os.WriteFile(aliasPath, []byte(otherAccount), 0o600); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			assertAliasIntact := func(stage string) {
+				t.Helper()
+				if raw, errRead := os.ReadFile(aliasPath); errRead != nil || string(raw) != otherAccount {
+					t.Fatalf("%s: other account file %q = %q, %v, want unchanged", stage, aliasPath, raw, errRead)
+				}
+			}
 
 			record := &cliproxyauth.Auth{
 				ID:       tt.authID,
@@ -695,35 +727,39 @@ func TestFileTokenStoreSaveAppendsJSONSuffixWhenFileNameMissingOrWithoutExt(t *t
 			if got := record.Attributes[cliproxyauth.AttributePath]; got != wantPath {
 				t.Fatalf("record path attr = %q, want %q", got, wantPath)
 			}
-			if _, errStat := os.Stat(filepath.Join(baseDir, tt.authID)); !os.IsNotExist(errStat) {
-				t.Fatalf("extensionless file %q should not exist, stat err = %v", tt.authID, errStat)
-			}
+			assertAliasIntact("save")
 			listed, errList := store.List(context.Background())
 			if errList != nil {
 				t.Fatalf("List() error = %v", errList)
 			}
-			if len(listed) != 1 || listed[0].FileName != tt.wantFileName {
-				t.Fatalf("List() = %#v, want 1 record with FileName=%q", listed, tt.wantFileName)
+			jsonFileName := tt.wantFileName
+			if filepath.Ext(jsonFileName) != ".json" {
+				jsonFileName = tt.aliasFileName
 			}
-			if errDel := store.Delete(context.Background(), tt.authID); errDel != nil {
-				t.Fatalf("Delete(%q) error = %v", tt.authID, errDel)
+			if len(listed) != 1 || listed[0].FileName != jsonFileName {
+				t.Fatalf("List() = %#v, want 1 record with FileName=%q", listed, jsonFileName)
+			}
+			if errDel := store.Delete(context.Background(), tt.wantFileName); errDel != nil {
+				t.Fatalf("Delete(%q) error = %v", tt.wantFileName, errDel)
 			}
 			if _, errStat := os.Stat(wantPath); !os.IsNotExist(errStat) {
 				t.Fatalf("saved file %q should be deleted, stat err = %v", wantPath, errStat)
 			}
+			assertAliasIntact("delete")
 		})
 	}
 }
 
-func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) {
-	t.Run("save migrates matching legacy file and leaves unrelated files intact", func(t *testing.T) {
+func TestFileTokenStoreKeepsExtensionlessCredentialsAndDeletesExactNames(t *testing.T) {
+	t.Run("explicit json save leaves another extensionless credential and unrelated files intact", func(t *testing.T) {
 		baseDir := t.TempDir()
 		store := NewFileTokenStore()
 		store.SetBaseDir(baseDir)
 
+		const otherAccount = `{"type":"xiaoyiwork","access_token":"other"}`
 		legacyPath := filepath.Join(baseDir, "123")
-		if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"old"}`), 0o600); errWrite != nil {
-			t.Fatalf("seed legacy file: %v", errWrite)
+		if errWrite := os.WriteFile(legacyPath, []byte(otherAccount), 0o600); errWrite != nil {
+			t.Fatalf("seed extensionless file: %v", errWrite)
 		}
 		unrelatedPath := filepath.Join(baseDir, "notes")
 		if errWrite := os.WriteFile(unrelatedPath, []byte("plain text"), 0o600); errWrite != nil {
@@ -732,6 +768,7 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 
 		record := &cliproxyauth.Auth{
 			ID:       "123",
+			FileName: "123.json",
 			Provider: "xiaoyiwork",
 			Metadata: map[string]any{"type": "xiaoyiwork", "access_token": "new"},
 		}
@@ -743,15 +780,15 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 		if savedPath != wantPath {
 			t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
 		}
-		if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
-			t.Fatalf("legacy extensionless auth %q should be cleaned up, stat err = %v", legacyPath, errStat)
+		if raw, errRead := os.ReadFile(legacyPath); errRead != nil || string(raw) != otherAccount {
+			t.Fatalf("extensionless credential %q = %q, %v, want unchanged", legacyPath, raw, errRead)
 		}
 		if _, errStat := os.Stat(unrelatedPath); errStat != nil {
 			t.Fatalf("unrelated file %q must remain untouched: %v", unrelatedPath, errStat)
 		}
 	})
 
-	t.Run("delete removes exact legacy file first when both bare and json files coexist", func(t *testing.T) {
+	t.Run("delete and its retry remove only the exact bare file", func(t *testing.T) {
 		baseDir := t.TempDir()
 		store := NewFileTokenStore()
 		store.SetBaseDir(baseDir)
@@ -765,21 +802,16 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 			t.Fatal(errWrite)
 		}
 
-		if errDel := store.Delete(context.Background(), "123"); errDel != nil {
-			t.Fatalf("Delete(123) error = %v", errDel)
-		}
-		if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
-			t.Fatalf("legacy file %q should be deleted, stat err = %v", legacyPath, errStat)
-		}
-		if _, errStat := os.Stat(jsonPath); errStat != nil {
-			t.Fatalf("canonical json file %q must remain intact: %v", jsonPath, errStat)
-		}
-
-		if errDel := store.Delete(context.Background(), "123"); errDel != nil {
-			t.Fatalf("second Delete(123) error = %v", errDel)
-		}
-		if _, errStat := os.Stat(jsonPath); !os.IsNotExist(errStat) {
-			t.Fatalf("canonical json file %q should be deleted on fallback, stat err = %v", jsonPath, errStat)
+		for attempt := range 2 {
+			if errDel := store.Delete(context.Background(), "123"); errDel != nil {
+				t.Fatalf("Delete(123) attempt %d error = %v", attempt, errDel)
+			}
+			if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
+				t.Fatalf("bare file %q should be deleted, stat err = %v", legacyPath, errStat)
+			}
+			if _, errStat := os.Stat(jsonPath); errStat != nil {
+				t.Fatalf("attempt %d: json file %q must remain intact: %v", attempt, jsonPath, errStat)
+			}
 		}
 	})
 
@@ -798,15 +830,14 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 		if errSave != nil {
 			t.Fatalf("Save() error = %v", errSave)
 		}
-		wantPath := absBareID + ".json"
-		if savedPath != wantPath {
-			t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+		if savedPath != absBareID {
+			t.Fatalf("Save() path = %q, want %q", savedPath, absBareID)
 		}
 		if errDel := store.Delete(context.Background(), record.ID); errDel != nil {
 			t.Fatalf("Delete(%q) error = %v", record.ID, errDel)
 		}
-		if _, errStat := os.Stat(wantPath); !os.IsNotExist(errStat) {
-			t.Fatalf("saved absolute json file %q should be deleted, stat err = %v", wantPath, errStat)
+		if _, errStat := os.Stat(absBareID); !os.IsNotExist(errStat) {
+			t.Fatalf("saved absolute file %q should be deleted, stat err = %v", absBareID, errStat)
 		}
 	})
 }

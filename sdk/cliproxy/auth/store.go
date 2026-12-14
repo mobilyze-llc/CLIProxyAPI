@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,77 +48,6 @@ func EnsureAuthJSONFileName(name string) string {
 		return trimmed
 	}
 	return trimmed + ".json"
-}
-
-// ErrInferredAuthFileConflict reports that a save would replace another
-// provider's or account's credential at a .json path that the store inferred
-// from an extensionless name.
-var ErrInferredAuthFileConflict = errors.New("inferred .json auth file holds another credential")
-
-// HasInferredAuthJSONName reports whether auth has no bound path and its .json
-// file name comes from an extensionless FileName or ID, including a FileName
-// that is the extensionless ID plus .json.
-func HasInferredAuthJSONName(auth *Auth) bool {
-	if auth == nil || strings.TrimSpace(auth.Attributes[AttributePath]) != "" {
-		return false
-	}
-	id := strings.TrimSpace(auth.ID)
-	name := strings.TrimSpace(auth.FileName)
-	if name == "" || name == EnsureAuthJSONFileName(id) {
-		name = id
-	}
-	return EnsureAuthJSONFileName(name) != name
-}
-
-// CheckInferredAuthJSON returns ErrInferredAuthFileConflict unless an inferred
-// filename targets the same provider and account. For a plugin-owned record,
-// ID plus .json identifies the account when both records lack email and account ID.
-func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
-	if !HasInferredAuthJSONName(auth) {
-		return nil
-	}
-	email, accountID := extractAuthIdentity(auth)
-	id := strings.TrimSpace(auth.ID)
-	pluginID := auth.Attributes[AttributePluginOwned] == "true" && id != "" && strings.TrimSpace(auth.FileName) == EnsureAuthJSONFileName(id)
-	if !matchesExistingPluginAuthJSON(existing, ExpectedAuthProvider(auth), email, accountID, id, true, pluginID) {
-		return ErrInferredAuthFileConflict
-	}
-	return nil
-}
-
-// CheckInferredAuthJSONFile checks inferred paths within the store directory.
-// An unreadable target or a path outside baseDir returns ErrInferredAuthFileConflict.
-func CheckInferredAuthJSONFile(auth *Auth, baseDir, path string) error {
-	if !HasInferredAuthJSONName(auth) {
-		return nil
-	}
-	dir, errDir := filepath.Abs(baseDir)
-	target, errTarget := filepath.Abs(path)
-	if errDir != nil || errTarget != nil {
-		return ErrInferredAuthFileConflict
-	}
-	rel, errRel := filepath.Rel(dir, target)
-	if errRel != nil || !filepath.IsLocal(rel) {
-		return ErrInferredAuthFileConflict
-	}
-	root, errOpen := os.OpenRoot(dir)
-	if errors.Is(errOpen, os.ErrNotExist) {
-		return nil
-	}
-	if errOpen != nil {
-		return ErrInferredAuthFileConflict
-	}
-	existing, errRead := root.ReadFile(rel)
-	if errClose := root.Close(); errClose != nil {
-		return ErrInferredAuthFileConflict
-	}
-	if errors.Is(errRead, os.ErrNotExist) {
-		return nil
-	}
-	if errRead != nil {
-		return ErrInferredAuthFileConflict
-	}
-	return CheckInferredAuthJSON(auth, existing)
 }
 
 // ResolvePersistedAuthFileName derives the persisted auth filename from a saved
@@ -348,14 +276,7 @@ func matchesExistingPluginAuthFile(fullPath, provider, recEmail, recAccountID, b
 		return false
 	}
 	raw, errRead := os.ReadFile(fullPath)
-	if errRead != nil {
-		return false
-	}
-	return matchesExistingPluginAuthJSON(raw, provider, recEmail, recAccountID, bareID, requireIdentity, false)
-}
-
-func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID, bareID string, requireIdentity, pluginID bool) bool {
-	if len(raw) == 0 {
+	if errRead != nil || len(raw) == 0 {
 		return false
 	}
 	var obj map[string]any
@@ -376,7 +297,7 @@ func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID,
 	if recEmail != "" && fileEmail != "" && !strings.EqualFold(recEmail, fileEmail) {
 		return false
 	}
-	if !requireIdentity || (pluginID && recEmail == "" && recAccountID == "" && fileEmail == "" && fileAccountID == "") {
+	if !requireIdentity {
 		return true
 	}
 	if fileAccountID != "" {
@@ -573,7 +494,8 @@ func NormalizePluginPersistFileName(authDir string, record *Auth) {
 	if record.Attributes != nil && strings.TrimSpace(record.Attributes[AttributePath]) != "" {
 		return
 	}
-	if strings.TrimSpace(record.FileName) != "" {
+	if fileName := strings.TrimSpace(record.FileName); fileName != "" {
+		record.FileName = EnsureAuthJSONFileName(fileName)
 		return
 	}
 	if existing := ResolveExistingPluginAuthFileName(authDir, record); existing != "" {

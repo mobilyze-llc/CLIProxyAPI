@@ -377,13 +377,19 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 			setter.SetBaseDir(summary.AuthDir)
 		}
 	}
-	savedPaths := make([]string, 0, len(auths))
+	records := make([]*coreauth.Auth, 0, len(auths))
 	for index, authData := range auths {
 		record := h.AuthDataToCoreAuth(authData, "", "")
 		if record == nil {
-			return savedPaths, fmt.Errorf("pluginhost: command-line auth %d is invalid", index+1)
+			return nil, fmt.Errorf("pluginhost: command-line auth %d is invalid", index+1)
 		}
-		coreauth.NormalizePluginPersistFileName(summary.AuthDir, record)
+		records = append(records, record)
+	}
+	if errName := ValidateLoginAuthFileNames(records); errName != nil {
+		return nil, errName
+	}
+	savedPaths := make([]string, 0, len(records))
+	for _, record := range records {
 		savedPath, errSave := store.Save(ctx, record)
 		if errSave != nil {
 			return savedPaths, fmt.Errorf("pluginhost: save command-line auth %s: %w", record.ID, errSave)
@@ -393,6 +399,19 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 		}
 	}
 	return savedPaths, nil
+}
+
+func ValidateLoginAuthFileNames(records []*coreauth.Auth) error {
+	for _, record := range records {
+		if record == nil || strings.TrimSpace(record.Attributes[coreauth.AttributePath]) != "" {
+			continue
+		}
+		name := firstNonEmpty(record.FileName, record.ID)
+		if !strings.HasSuffix(strings.ToLower(name), ".json") {
+			return fmt.Errorf("pluginhost: plugin auth %q must name a .json file", name)
+		}
+	}
+	return nil
 }
 
 func appendCommandLineSavedPaths(stdout []byte, savedPaths []string) []byte {
