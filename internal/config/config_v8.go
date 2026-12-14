@@ -3,7 +3,9 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -574,6 +576,9 @@ func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 type ArchivedV8Section struct {
 	Section string
 	Comment string
+
+	containsPlaintext bool
+	encodedCopies     []string
 }
 
 // NormalizeConfigLayout removes conflicting legacy fields. migrate also moves
@@ -586,15 +591,30 @@ func NormalizeConfigLayout(data []byte, migrate bool) ([]byte, bool, error) {
 	return out, changed, err
 }
 
-// ProjectV8ConfigLayout returns a temporary v8 view and its archived sections.
-func ProjectV8ConfigLayout(data []byte) ([]byte, []ArchivedV8Section, error) {
-	out, _, sections, err := NormalizeConfigLayoutSilent(data, true)
-	return out, sections, err
-}
-
 // NormalizeConfigLayoutSilent normalizes a config for saving without emitting
 // migration warnings. Callers may report the archived sections once saved.
 func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []ArchivedV8Section, error) {
+	return normalizeConfigLayoutForSave(data, migrate, nil)
+}
+
+func normalizeConfigLayoutForSave(data []byte, migrate bool, originalSecrets map[string]bool) ([]byte, bool, []ArchivedV8Section, error) {
+	out, changed, sections, err := normalizeConfigLayout(data, migrate, originalSecrets)
+	for _, section := range sections {
+		if section.containsPlaintext {
+			return nil, false, nil, errConfigSaveOrphansSecret
+		}
+	}
+	return out, changed, sections, err
+}
+
+// ProjectV8ConfigLayout allows archives in a temporary view so that an explicit
+// edit can discard an unsafe archive. Check retained archives before saving.
+func ProjectV8ConfigLayout(data []byte) ([]byte, []ArchivedV8Section, error) {
+	out, _, sections, err := normalizeConfigLayout(data, true, nil)
+	return out, sections, err
+}
+
+func normalizeConfigLayout(data []byte, migrate bool, originalSecrets map[string]bool) ([]byte, bool, []ArchivedV8Section, error) {
 	docs, err := decodeConfigStream(data)
 	if err != nil {
 		return nil, false, nil, err
@@ -620,6 +640,10 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 		}
 		return out, true, nil, errEncode
 	}
+	// Capture current candidates before migration drops shadowed settings, and
+	// retain candidates that were already replaced when merging runtime values.
+	secrets, _, _ := inspectConfigSecrets(docs)
+	maps.Copy(secrets, originalSecrets)
 	root = expandConfigAliases(root)
 	doc.Content[0] = root
 	changed, err := normalizeV8PrivateIPAlias(root, migrate)
@@ -686,7 +710,7 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 		// Existing unknown fields are ignored by the runtime. Retain their
 		// contents as comments while keeping new v8 writes strictly validated.
 		var errComment error
-		commented, errComment = commentUnknownV8Sections(root)
+		commented, errComment = commentUnknownV8Sections(root, configPlaintextValues(secrets))
 		if errComment != nil {
 			return nil, false, nil, errComment
 		}
@@ -802,6 +826,45 @@ func WarnUnrecognizedV8Sections(sections []ArchivedV8Section) {
 	}
 }
 
+// ValidateV8ConfigArchives rejects secret-bearing archives from a temporary
+// projection if the edited file would keep them.
+func ValidateV8ConfigArchives(data []byte, sections []ArchivedV8Section) error {
+	if !slices.ContainsFunc(sections, func(section ArchivedV8Section) bool { return section.containsPlaintext }) {
+		return nil
+	}
+	if codec := configUTF16Encoding(data); codec != nil {
+		decoded, errDecode := codec.NewDecoder().Bytes(data)
+		if errDecode != nil {
+			return errDecode
+		}
+		data = decoded
+	}
+	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	// Check potential comment text in the entire final stream, including inline
+	// and unattached comments. Match only complete known encodings, even if an
+	// edit wrapped the binary value across comment lines.
+	var comments strings.Builder
+	for line := range strings.FieldsFuncSeq(source, isConfigLineBreak) {
+		if _, comment, ok := strings.Cut(line, "#"); ok {
+			comments.WriteString(stripConfigWhitespace(comment))
+		} else {
+			comments.WriteByte('\n')
+		}
+	}
+	commentText := comments.String()
+	for _, section := range sections {
+		if section.containsPlaintext && strings.Contains(source, section.Comment) {
+			return errConfigSaveOrphansSecret
+		}
+		for _, encoded := range section.encodedCopies {
+			if strings.Contains(commentText, encoded) {
+				return errConfigSaveOrphansSecret
+			}
+		}
+	}
+	return nil
+}
+
 // FilterArchivedV8Sections returns the subset of sections whose exact root-level
 // archived comment block is preserved in data.
 func FilterArchivedV8Sections(data []byte, sections []ArchivedV8Section) []ArchivedV8Section {
@@ -882,8 +945,8 @@ func warnUnrecognizedV8Section(section string) {
 	log.Warn(msg)
 }
 
-func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
-	warned, err := commentUnknownV8Fields(root, root, v8AllowedRoots(), "")
+func commentUnknownV8Sections(root *yaml.Node, plaintext map[string]bool) ([]ArchivedV8Section, error) {
+	warned, err := commentUnknownV8Fields(root, root, v8AllowedRoots(), "", plaintext)
 	if err != nil {
 		return nil, err
 	}
@@ -937,7 +1000,7 @@ func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
 		if node == nil || node.Kind != yaml.MappingNode || children[path] == nil {
 			return nil
 		}
-		nestedWarned, errFields := commentUnknownV8Fields(node, root, children[path], path)
+		nestedWarned, errFields := commentUnknownV8Fields(node, root, children[path], path, plaintext)
 		if errFields != nil {
 			return errFields
 		}
@@ -958,7 +1021,7 @@ func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
 	return warned, nil
 }
 
-func commentUnknownV8Fields(node *yaml.Node, archive *yaml.Node, allowed map[string]bool, path string) ([]ArchivedV8Section, error) {
+func commentUnknownV8Fields(node *yaml.Node, archive *yaml.Node, allowed map[string]bool, path string, plaintext map[string]bool) ([]ArchivedV8Section, error) {
 	var comments []string
 	var warned []ArchivedV8Section
 	for i := 0; i+1 < len(node.Content); {
@@ -974,13 +1037,18 @@ func commentUnknownV8Fields(node *yaml.Node, archive *yaml.Node, allowed map[str
 		keyNode := *node.Content[i]
 		keyNode.Value = section
 		entry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{&keyNode, node.Content[i+1]}}
+		// Check decoded values while the YAML tags are still available. Once
+		// archived, an encoded copy need not contain the secret's own encoding.
+		archived := ArchivedV8Section{Section: section}
+		inspectV8Archive(entry, plaintext, &archived)
 		data, errMarshal := yaml.Marshal(entry)
 		if errMarshal != nil {
 			return nil, errMarshal
 		}
 		text := strings.TrimSuffix(string(data), "\n")
 		commentBlock := "# " + strings.ReplaceAll(text, "\n", "\n# ")
-		warned = append(warned, ArchivedV8Section{Section: section, Comment: commentBlock})
+		archived.Comment = commentBlock
+		warned = append(warned, archived)
 		comments = append(comments, commentBlock)
 		node.Content = append(node.Content[:i], node.Content[i+2:]...)
 	}
@@ -989,6 +1057,21 @@ func commentUnknownV8Fields(node *yaml.Node, archive *yaml.Node, allowed map[str
 		archive.FootComment = strings.TrimSpace(archive.FootComment + "\n" + strings.Join(comments, "\n"))
 	}
 	return warned, nil
+}
+
+func inspectV8Archive(node *yaml.Node, plaintext map[string]bool, archived *ArchivedV8Section) {
+	if len(plaintext) == 0 {
+		return
+	}
+	if !isConfigNullScalar(node) && containsConfigScalarSecret(node, plaintext) {
+		archived.containsPlaintext = true
+		if node.ShortTag() == "!!binary" {
+			archived.encodedCopies = append(archived.encodedCopies, stripConfigWhitespace(node.Value))
+		}
+	}
+	for _, child := range node.Content {
+		inspectV8Archive(child, plaintext, archived)
+	}
 }
 
 // The deprecated allow flag is the inverse of disable-private-remote-ips.

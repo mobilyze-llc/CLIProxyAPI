@@ -33,23 +33,33 @@ func (*verifiedWatchConfigPersister) PersistAuthFiles(context.Context, string, .
 	return nil
 }
 
-func TestWatcherRejectsPlaintextManagementKeyInLaterDocumentAfterSave(t *testing.T) {
+func TestWatcherPersistenceStillRejectsPlaintextAfterUnrelatedConfigSave(t *testing.T) {
 	const (
 		id     = "e8bd1fce-3d81-4e40-9589-17b8709159eb"
 		secret = "local-watch-upload-key"
 	)
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	raw := []byte("port: 8317\nserver: {server-id: " + id + "}\nremote-management: {secret-key: " + secret + "}\n---\nmanagement: {secret-key: " + secret + "}\n")
+	raw := []byte("port: 8317\nserver: {server-id: " + id + "}\nremote-management: {secret-key: " + secret + "}\n---\ncopy: " + secret + "\n")
 	if errCreate := config.CreateConfigFile(path, raw); errCreate != nil {
 		t.Fatal(errCreate)
 	}
 	if prepared, errPrepare := config.PrepareConfigFileForUploadWithOptional(path, false); errPrepare == nil || prepared != nil {
-		t.Fatal("startup upload preparation did not reject the later plaintext key")
+		t.Fatal("startup upload preparation did not reject the plaintext copy")
 	}
 	cfg, errLoad := config.LoadConfig(path)
 	if errLoad != nil || cfg.RemoteManagement.SecretKey == secret {
 		t.Fatalf("local startup did not use an in-memory hash: %v", errLoad)
 	}
+	cfg.Debug = true
+	if errSave := config.SaveConfigPreserveComments(path, cfg); errSave == nil {
+		t.Fatal("unrelated save replaced the only identifiable plaintext setting")
+	}
+	before, err := config.ReadConfigFile(path)
+	if err != nil || !bytes.Equal(before, raw) {
+		t.Fatalf("unsafe save changed the source snapshot: %v", err)
+	}
+	// An unrelated edit that preserves the identifying key remains safe to
+	// store locally. Run the watcher reload path and wait for its upload attempt.
 	if errSave := config.SaveConfigPreserveCommentsUpdateNestedScalar(path, []string{"host"}, "localhost"); errSave != nil {
 		t.Fatal(errSave)
 	}
@@ -70,7 +80,7 @@ func TestWatcherRejectsPlaintextManagementKeyInLaterDocumentAfterSave(t *testing
 	select {
 	case result := <-persister.results:
 		if result.err == nil || result.data != nil {
-			t.Fatal("Watcher persistence approved a snapshot containing a later plaintext key")
+			t.Fatal("Watcher persistence approved a snapshot containing a plaintext copy")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Watcher did not try to persist the unrelated edit")

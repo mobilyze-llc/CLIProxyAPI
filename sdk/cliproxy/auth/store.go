@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,6 +49,56 @@ func EnsureAuthJSONFileName(name string) string {
 		return trimmed
 	}
 	return trimmed + ".json"
+}
+
+// ErrInferredAuthFileConflict reports that a save would replace another
+// provider's or account's credential at a .json path that the store inferred
+// from an extensionless name.
+var ErrInferredAuthFileConflict = errors.New("inferred .json auth file holds another credential")
+
+// HasInferredAuthJSONName reports whether auth has no bound path and its .json
+// file name comes from an extensionless FileName or ID, including a FileName
+// that is the extensionless ID plus .json.
+func HasInferredAuthJSONName(auth *Auth) bool {
+	if auth == nil || strings.TrimSpace(auth.Attributes[AttributePath]) != "" {
+		return false
+	}
+	id := strings.TrimSpace(auth.ID)
+	name := strings.TrimSpace(auth.FileName)
+	if name == "" || name == EnsureAuthJSONFileName(id) {
+		name = id
+	}
+	return EnsureAuthJSONFileName(name) != name
+}
+
+// CheckInferredAuthJSON returns ErrInferredAuthFileConflict when auth has an
+// inferred .json name and existing is not a credential of the same provider
+// without a conflicting email or account ID.
+func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
+	if !HasInferredAuthJSONName(auth) {
+		return nil
+	}
+	email, accountID := extractAuthIdentity(auth)
+	if !matchesExistingPluginAuthJSON(existing, strings.TrimSpace(ExpectedAuthProvider(auth)), email, accountID, strings.TrimSpace(auth.ID), false) {
+		return ErrInferredAuthFileConflict
+	}
+	return nil
+}
+
+// CheckInferredAuthJSONFile applies CheckInferredAuthJSON to the file at path
+// when it exists.
+func CheckInferredAuthJSONFile(auth *Auth, path string) error {
+	if !HasInferredAuthJSONName(auth) {
+		return nil
+	}
+	existing, errRead := os.ReadFile(path)
+	if errors.Is(errRead, os.ErrNotExist) {
+		return nil
+	}
+	if errRead != nil {
+		return ErrInferredAuthFileConflict
+	}
+	return CheckInferredAuthJSON(auth, existing)
 }
 
 // ResolvePersistedAuthFileName derives the persisted auth filename from a saved
@@ -276,7 +327,14 @@ func matchesExistingPluginAuthFile(fullPath, provider, recEmail, recAccountID, b
 		return false
 	}
 	raw, errRead := os.ReadFile(fullPath)
-	if errRead != nil || len(raw) == 0 {
+	if errRead != nil {
+		return false
+	}
+	return matchesExistingPluginAuthJSON(raw, provider, recEmail, recAccountID, bareID, requireIdentity)
+}
+
+func matchesExistingPluginAuthJSON(raw []byte, provider, recEmail, recAccountID, bareID string, requireIdentity bool) bool {
+	if len(raw) == 0 {
 		return false
 	}
 	var obj map[string]any
@@ -494,8 +552,7 @@ func NormalizePluginPersistFileName(authDir string, record *Auth) {
 	if record.Attributes != nil && strings.TrimSpace(record.Attributes[AttributePath]) != "" {
 		return
 	}
-	if fileName := strings.TrimSpace(record.FileName); fileName != "" {
-		record.FileName = EnsureAuthJSONFileName(fileName)
+	if strings.TrimSpace(record.FileName) != "" {
 		return
 	}
 	if existing := ResolveExistingPluginAuthFileName(authDir, record); existing != "" {

@@ -269,6 +269,10 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if errInferred := s.checkInferredAuthTarget(ctx, auth, path); errInferred != nil {
+		return "", errInferred
+	}
+
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("postgres store: create auth directory: %w", err)
 	}
@@ -659,6 +663,30 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 	`, s.fullTableName(s.cfg.AuthTable))
 	if _, err := s.db.ExecContext(ctx, query, relID, jsonPayload); err != nil {
 		return fmt.Errorf("postgres store: upsert auth record: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) checkInferredAuthTarget(ctx context.Context, auth *cliproxyauth.Auth, path string) error {
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+		return fmt.Errorf("postgres store: %w: %s", errInferred, path)
+	}
+	if s.db == nil || !cliproxyauth.HasInferredAuthJSONName(auth) || cliproxyauth.AuthFileExistsNotDir(path) {
+		return nil
+	}
+	relID, err := s.relativeAuthID(path)
+	if err != nil {
+		return err
+	}
+	query := fmt.Sprintf("SELECT content FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
+	var content []byte
+	if err = s.db.QueryRowContext(ctx, query, relID).Scan(&content); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("postgres store: read auth record: %w", err)
+	}
+	if errInferred := cliproxyauth.CheckInferredAuthJSON(auth, content); errInferred != nil {
+		return fmt.Errorf("postgres store: %w: %s", errInferred, path)
 	}
 	return nil
 }

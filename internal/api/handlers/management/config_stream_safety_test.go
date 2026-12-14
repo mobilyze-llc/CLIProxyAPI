@@ -11,11 +11,10 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"golang.org/x/crypto/bcrypt"
 	textunicode "golang.org/x/text/encoding/unicode"
 )
 
-func TestConfigV8MutationArchivesFieldsMatchingManagementKey(t *testing.T) {
+func TestConfigV8MutationDoesNotOrphanPlaintextInArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting, copy string
 	}{
@@ -24,12 +23,12 @@ func TestConfigV8MutationArchivesFieldsMatchingManagementKey(t *testing.T) {
 		{"folded", "secret-key: \"local-archived\\nmanagement-key\"\n", "obsolete: >-\n  local-archived\n\n  management-key\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertConfigV8MatchingArchive(t, tc.setting, tc.copy)
+			assertConfigV8ArchiveProtection(t, tc.setting, tc.copy)
 		})
 	}
 }
 
-func assertConfigV8MatchingArchive(t *testing.T, setting, copy string) {
+func assertConfigV8ArchiveProtection(t *testing.T, setting, copy string) {
 	t.Helper()
 	raw := []byte("config-version: 8\nserver: {server-id: " + previousServerID + "}\n" +
 		"management: {secret-key: ''}\nremote-management:\n  " + setting + copy)
@@ -37,47 +36,24 @@ func assertConfigV8MatchingArchive(t *testing.T, setting, copy string) {
 	if errCreate := config.CreateConfigFile(path, raw); errCreate != nil {
 		t.Fatal(errCreate)
 	}
+	if prepared, errPrepare := config.PrepareConfigFileForUploadWithOptional(path, false); errPrepare == nil || prepared != nil {
+		t.Fatal("initial plaintext copy did not block upload")
+	}
 	h := NewHandler(&config.Config{}, path, nil)
 	router := gin.New()
 	router.PATCH("/v8/management/config", h.ConfigV8)
 	res := httptest.NewRecorder()
 	router.ServeHTTP(res, httptest.NewRequest(http.MethodPatch, "/v8/management/config", strings.NewReader(`{"server":{"port":9443}}`)))
-	if res.Code != http.StatusOK {
-		t.Fatalf("PATCH: %d %s", res.Code, res.Body)
+	if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "without its identifying setting") || strings.Contains(res.Body.String(), "local-archived") {
+		t.Fatalf("unrelated PATCH did not refuse orphaning during archive: %d %s", res.Code, res.Body)
 	}
 	updated, err := config.ReadConfigFile(path)
-	if err != nil || !bytes.Contains(updated, []byte("# obsolete:")) || !bytes.Contains(updated, []byte("port: 9443")) {
-		t.Fatalf("missing archive or port update: %v\n%s", err, updated)
-	}
-	if errVerify := config.VerifyConfigBytesForUpload(updated); errVerify != nil {
-		t.Fatal(errVerify)
+	if err != nil || !bytes.Equal(updated, raw) {
+		t.Fatalf("refused PATCH modified its source snapshot: %v", err)
 	}
 }
 
-func TestConfigV8RotateKeyMatchingPortSubstring(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	raw := []byte("config-version: 8\nserver: {server-id: " + previousServerID + ", port: 8317}\nmanagement: {secret-key: port}\n# Server port\n")
-	if err := config.CreateConfigFile(path, raw); err != nil {
-		t.Fatal(err)
-	}
-	router := gin.New()
-	router.PATCH("/v8/management/config", NewHandler(&config.Config{}, path, nil).ConfigV8)
-	res := httptest.NewRecorder()
-	router.ServeHTTP(res, httptest.NewRequest(http.MethodPatch, "/v8/management/config", strings.NewReader(`{"management":{"secret-key":"server"}}`)))
-	if res.Code != http.StatusOK {
-		t.Fatalf("PATCH: %d %s", res.Code, res.Body)
-	}
-	prepared, err := config.PrepareConfigFileForUploadWithOptional(path, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, errParse := config.ParseConfigBytes(prepared)
-	if errParse != nil || cfg.Port != 8317 || bcrypt.CompareHashAndPassword([]byte(cfg.RemoteManagement.SecretKey), []byte("server")) != nil {
-		t.Fatalf("unexpected config after rotation: %v", errParse)
-	}
-}
-
-func TestConfigV8BinaryArchiveAndCommentsDoNotBlockSave(t *testing.T) {
+func TestConfigV8BinaryArchiveRequiresExplicitRemoval(t *testing.T) {
 	const secret = "local-archived-management-key"
 	const header = "config-version: 8\nserver: {server-id: " + previousServerID + "}\n"
 	const suffix = "--- # retained document\r\nvalue: unchanged\r\n"
@@ -99,12 +75,14 @@ func TestConfigV8BinaryArchiveAndCommentsDoNotBlockSave(t *testing.T) {
 			router.PUT("/v8/management/config.yaml", h.ConfigV8)
 			res := httptest.NewRecorder()
 			router.ServeHTTP(res, httptest.NewRequest(http.MethodPatch, "/v8/management/config", strings.NewReader(`{"server":{"port":9443}}`)))
-			if res.Code != http.StatusOK {
-				t.Fatalf("PATCH: %d %s", res.Code, res.Body)
+			if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "without its identifying setting") || strings.Contains(res.Body.String(), secret) {
+				t.Errorf("PATCH must not archive a decoded plaintext copy: %d %s", res.Code, res.Body)
 			}
-			prepared, errPrepare := config.PrepareConfigFileForUploadWithOptional(path, false)
-			if errPrepare != nil || !bytes.Contains(prepared, []byte(encoded[:20])) || !bytes.HasSuffix(prepared, []byte(suffix)) {
-				t.Fatalf("archive or suffix lost: %v\n%s", errPrepare, prepared)
+			if saved, errRead := config.ReadConfigFile(path); errRead != nil || !bytes.Equal(saved, raw) {
+				t.Errorf("refused PATCH modified the source snapshot: %v", errRead)
+			}
+			if prepared, errPrepare := config.PrepareConfigFileForUploadWithOptional(path, false); errPrepare == nil || prepared != nil {
+				t.Error("upload accepted the copy after the attempted save")
 			}
 
 			const cleared = header + "management: {secret-key: ''}\n"
@@ -116,11 +94,11 @@ func TestConfigV8BinaryArchiveAndCommentsDoNotBlockSave(t *testing.T) {
 			} {
 				res := httptest.NewRecorder()
 				router.ServeHTTP(res, httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml", strings.NewReader(moved.body)))
-				if res.Code != http.StatusOK {
-					t.Fatalf("%s: PUT: %d %s", moved.name, res.Code, res.Body)
+				if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "without its identifying setting") {
+					t.Fatalf("%s: explicit replacement kept the encoded copy: %d %s", moved.name, res.Code, res.Body)
 				}
-				if saved, errRead := config.ReadConfigFile(path); errRead != nil || !bytes.Contains(saved, []byte(encoded[:20])) {
-					t.Fatalf("%s: lost comment: %v", moved.name, errRead)
+				if saved, errRead := config.ReadConfigFile(path); errRead != nil || !bytes.Equal(saved, raw) {
+					t.Fatalf("%s: refused replacement modified the source snapshot: %v", moved.name, errRead)
 				}
 			}
 
@@ -129,7 +107,7 @@ func TestConfigV8BinaryArchiveAndCommentsDoNotBlockSave(t *testing.T) {
 			if res.Code != http.StatusOK {
 				t.Fatalf("explicit replacement removing both the key and the copy: %d %s", res.Code, res.Body)
 			}
-			prepared, errPrepare = config.PrepareConfigFileForUploadWithOptional(path, false)
+			prepared, errPrepare := config.PrepareConfigFileForUploadWithOptional(path, false)
 			if errPrepare != nil || bytes.Contains(prepared, []byte(encoded)) || bytes.Contains(prepared, []byte(secret)) || !bytes.HasSuffix(prepared, []byte(suffix)) {
 				t.Fatalf("upload after explicit removal failed, retained the copy, or lost the suffix: %v", errPrepare)
 			}

@@ -205,6 +205,10 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+		return "", fmt.Errorf("object store: %w: %s", errInferred, path)
+	}
+
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("object store: create auth directory: %w", err)
 	}

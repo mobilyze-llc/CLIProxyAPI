@@ -104,6 +104,10 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+		return "", fmt.Errorf("auth filestore: %w: %s", errInferred, path)
+	}
+
 	if binding, _ := auth.Metadata[antigravity.LoginAccountBindingKey].(string); binding != "" && cliproxyauth.HasAuthCreationIntent(ctx) {
 		if errOwner := checkAntigravityFileLoginSave(ctx, path, binding, auth); errOwner != nil {
 			return "", errOwner
