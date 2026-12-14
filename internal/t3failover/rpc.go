@@ -1,0 +1,198 @@
+package t3failover
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gorilla/websocket"
+	"github.com/sirupsen/logrus"
+)
+
+var (
+	ErrAuthBlocked     = errors.New("blocked_auth")
+	ErrProtocolBlocked = errors.New("blocked_protocol")
+	errSnapshot        = errors.New("fresh snapshot required")
+	errRPC             = errors.New("RPC failed")
+)
+
+func AcquireTicket(ctx context.Context, h Host) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+"/api/auth/websocket-ticket", nil)
+	if err != nil {
+		return "", errRPC
+	}
+	req.Header.Set("Authorization", "Bearer "+h.token)
+	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
+	resp, errDo := client.Do(req)
+	if errDo != nil {
+		return "", errRPC
+	}
+	var result struct{ Ticket string }
+	errRead := readResponse(resp, &result)
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return "", ErrAuthBlocked
+	}
+	if errRead != nil || result.Ticket == "" {
+		return "", errRPC
+	}
+	return result.Ticket, nil
+}
+
+type rpc struct {
+	ws     *websocket.Conn
+	writer sync.Mutex
+	next   atomic.Uint64
+	calls  sync.Map
+}
+
+func connect(ctx context.Context, h Host) (*rpc, error) {
+	ticket, err := AcquireTicket(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, NetDialContext: dialer.DialContext}
+	address := "ws" + strings.TrimPrefix(h.BaseURL, "http") + "/ws?orchestrationProtocol=2&wsTicket=" + url.QueryEscape(ticket)
+	ws, resp, errDial := d.DialContext(ctx, address, nil)
+	if errDial != nil {
+		if resp != nil {
+			if errClose := resp.Body.Close(); errClose != nil {
+				logrus.Warn("handshake response close failed")
+			}
+			switch resp.StatusCode {
+			case 426:
+				return nil, ErrProtocolBlocked
+			case 401, 403:
+				return nil, ErrAuthBlocked
+			}
+		}
+		return nil, errRPC
+	}
+	return &rpc{ws: ws}, nil
+}
+
+func (c *rpc) close() {
+	if errClose := c.ws.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+		logrus.Warn("WebSocket close failed")
+	}
+}
+
+type request struct {
+	Tag     string   `json:"_tag"`
+	ID      string   `json:"id"`
+	Method  string   `json:"tag"`
+	Payload any      `json:"payload"`
+	Headers []string `json:"headers"`
+}
+
+func (c *rpc) write(ctx context.Context, msg any) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return errRPC
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.ws.WriteMessage(websocket.TextMessage, data) != nil {
+		c.close()
+		return errRPC
+	}
+	return nil
+}
+
+func (c *rpc) call(ctx context.Context, method string, payload, out any) error {
+	id := strconv.FormatUint(c.next.Add(1), 10)
+	ch := make(chan json.RawMessage, 1)
+	c.calls.Store(id, ch)
+	defer c.calls.Delete(id)
+	if err := c.write(ctx, request{"Request", id, method, payload, []string{}}); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case data := <-ch:
+		if data == nil || (out != nil && json.Unmarshal(data, out) != nil) {
+			return errRPC
+		}
+		return nil
+	}
+}
+
+type frame struct {
+	Tag       string `json:"_tag"`
+	RequestID string
+	Values    []json.RawMessage
+	Exit      struct {
+		Tag   string `json:"_tag"`
+		Value json.RawMessage
+		Cause []struct {
+			Error struct {
+				Tag string `json:"_tag"`
+			}
+		}
+	}
+}
+
+func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMessage) error) error {
+	for {
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return errRPC
+		}
+		var f frame
+		if json.Unmarshal(data, &f) != nil {
+			return errRPC
+		}
+		onFrame()
+		switch f.Tag {
+		case "Ping":
+			if errPong := c.write(ctx, struct {
+				Tag string `json:"_tag"`
+			}{"Pong"}); errPong != nil {
+				return errPong
+			}
+		case "Pong":
+		case "Chunk":
+			if f.RequestID != "0" {
+				return errRPC
+			}
+			for _, value := range f.Values {
+				if errItem := onItem(value); errItem != nil {
+					return errItem
+				}
+			}
+			if errAck := c.write(ctx, struct {
+				Tag string `json:"_tag"`
+				ID  string `json:"requestId"`
+			}{"Ack", f.RequestID}); errAck != nil {
+				return errAck
+			}
+		case "Exit":
+			for _, cause := range f.Exit.Cause {
+				if cause.Error.Tag == "EnvironmentAuthorizationError" {
+					return ErrAuthBlocked
+				}
+			}
+			if f.RequestID == "0" {
+				return errSnapshot
+			}
+			if waiter, ok := c.calls.LoadAndDelete(f.RequestID); ok {
+				if f.Exit.Tag != "Success" {
+					f.Exit.Value = nil
+				}
+				waiter.(chan json.RawMessage) <- f.Exit.Value
+			}
+		}
+	}
+}
