@@ -81,6 +81,7 @@ func (s *session) reconcile(ctx context.Context, t thread, e episode) (episode, 
 	latest := latestExecutedRun(p.Runs)
 	linked := false
 	changed := false
+	switched := false
 	for source, i := range e.Intents {
 		match := slices.IndexFunc(p.Runs, func(r run) bool { return r.ManualContinuationOfRunID == source || r.UserMessageID == i.MessageID })
 		if match >= 0 {
@@ -88,13 +89,14 @@ func (s *session) reconcile(ctx context.Context, t thread, e episode) (episode, 
 			if r.ProviderInstanceID == i.TargetInstanceID && ((r.ID == t.LatestRunID && t.ProviderInstanceID == r.ProviderInstanceID) || (r.ID == latest.ID && t.LatestRunID == source)) {
 				linked = true
 			}
+			switched = switched || i.State == "pending"
 			if i.State != "confirmed" {
 				i.State = "confirmed"
 				changed = true
 			}
 		} else if latest.ID == source && t.LatestRunID == source && latest.ProviderInstanceID == t.ProviderInstanceID {
 			linked = true
-			if !t.eligible(s.now()) && i.State != "superseded" {
+			if t.retired() && i.State != "superseded" {
 				i.State = "superseded"
 				changed = true
 			}
@@ -110,6 +112,9 @@ func (s *session) reconcile(ctx context.Context, t thread, e episode) (episode, 
 	}
 	if changed && !s.journal.save(ctx, e) {
 		return e, false
+	}
+	if switched {
+		s.record(s.Name, "switched")
 	}
 	if e.State == "resolved" {
 		return episode{}, latest.ID == t.LatestRunID && latest.ManualContinuationOfRunID == "" && latest.ID != e.RootRunID
@@ -225,7 +230,7 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 	if !ok || concreteModel(final, p, accounts[t.ProviderInstanceID].provider) != slug || !bytes.Equal(final.ModelSelection.Options, r.ModelSelection.Options) || final.ModelSelection.Model != r.ModelSelection.Model {
 		return
 	}
-	i := newIntent(s.Name, t.ID, r, target)
+	i := newIntent(s.Name, t.ID, r, slug, target)
 	if replay {
 		if !bytes.Equal(prior.ModelSelectionRaw, i.ModelSelectionRaw) {
 			return
@@ -264,13 +269,13 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 		Model:          i.ModelSelectionRaw,
 	}
 	cmd.Mode.Type = "start_immediately"
-	if s.call(ctx, "orchestration.dispatchCommand", cmd, nil) != nil {
+	if s.call(s.ctx, "orchestration.dispatchCommand", cmd, nil) != nil {
 		s.record(s.Name, "dispatch_failed")
 		return
 	}
 	i.State = "dispatched"
 	e.Intents[r.ID] = i
-	if s.journal.save(ctx, e) {
+	if s.journal.save(s.ctx, e) {
 		s.record(s.Name, "switched")
 	}
 }

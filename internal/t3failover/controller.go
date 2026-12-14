@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,7 +49,7 @@ func (c *Controller) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, host := range c.config.Hosts {
 		wg.Go(func() {
-			w := watcher{Controller: c, Host: host}
+			w := watcher{Controller: c, Host: host, pending: map[string]bool{}, baseline: map[string]string{}}
 			w.watch(ctx)
 		})
 	}
@@ -78,6 +79,8 @@ type watcher struct {
 	valid      bool
 	mu         sync.Mutex
 	rows       map[string]row
+	pending    map[string]bool
+	baseline   map[string]string
 }
 
 type job struct {
@@ -131,7 +134,14 @@ func (w *watcher) watch(ctx context.Context) {
 }
 
 func (s *session) subscribe() error {
+	s.mu.Lock()
 	s.recovery = s.journal.threads(s.Name)
+	for id := range s.pending {
+		if !slices.Contains(s.recovery, id) {
+			s.recovery = append(s.recovery, id)
+		}
+	}
+	s.mu.Unlock()
 	var payload any = struct{}{}
 	if s.valid {
 		payload = struct {
@@ -177,6 +187,11 @@ func (s *session) item(raw json.RawMessage) error {
 		}
 		old := s.rows
 		s.rows = rows
+		for id, runID := range s.baseline {
+			if rows[id].LatestRunID != runID {
+				delete(s.baseline, id)
+			}
+		}
 		for id := range s.jobs {
 			if _, ok := rows[id]; !ok {
 				s.schedule(id)
@@ -185,11 +200,11 @@ func (s *session) item(raw json.RawMessage) error {
 		s.sequence = e.Snapshot.SnapshotSequence
 		s.valid = true
 		s.snapshot = true
-		if old != nil {
-			for id, r := range rows {
-				if changed(old[id].thread, r.thread, s.now()) {
-					s.schedule(id)
-				}
+		for id, r := range rows {
+			if old == nil && r.Status == "failed" && r.LatestRunID != "" && s.journal.lookup(s.Name, id).State == "" {
+				s.baseline[id] = r.LatestRunID
+			} else if old != nil && changed(old[id].thread, r.thread, s.now()) {
+				s.schedule(id)
 			}
 		}
 		s.synchronized()
@@ -211,6 +226,7 @@ func (s *session) item(raw json.RawMessage) error {
 		previous, exists := s.rows[id]
 		if e.Kind == "thread.removed" || e.Location != "active" {
 			delete(s.rows, id)
+			delete(s.baseline, id)
 			s.schedule(id)
 			break
 		}
@@ -230,6 +246,9 @@ func (s *session) item(raw json.RawMessage) error {
 			}
 		}
 		s.rows[id] = row{t, data}
+		if s.baseline[id] != t.LatestRunID {
+			delete(s.baseline, id)
+		}
 		if changed(previous.thread, t, s.now()) {
 			s.schedule(id)
 		}
@@ -255,6 +274,7 @@ func (s *session) synchronized() {
 }
 
 func (s *session) schedule(id string) {
+	s.pending[id] = true
 	if current := s.jobs[id]; current != nil {
 		current.dirty = true
 		if current.cancel != nil {
@@ -272,13 +292,18 @@ func (s *session) schedule(id string) {
 			ctx, cancel := context.WithCancel(s.ctx)
 			j.cancel = cancel
 			j.dirty = false
-			s.mu.Unlock()
-			s.evaluate(ctx, id, t)
+			if runID, historical := s.baseline[id]; !historical || runID != t.LatestRunID {
+				s.mu.Unlock()
+				s.evaluate(ctx, id, t)
+				s.mu.Lock()
+			}
 			cancel()
-			s.mu.Lock()
 			if !j.dirty {
 				break
 			}
+		}
+		if s.ctx.Err() == nil && !j.dirty {
+			delete(s.pending, id)
 		}
 		delete(s.jobs, id)
 	})

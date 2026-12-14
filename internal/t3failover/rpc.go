@@ -58,8 +58,8 @@ func connect(ctx context.Context, h Host) (*rpc, error) {
 	if err != nil {
 		return nil, err
 	}
-	dialer := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, NetDialContext: dialer.DialContext}
+	dialer := net.Dialer{KeepAlive: 30 * time.Second}
+	d := websocket.Dialer{NetDialContext: dialer.DialContext}
 	address := "ws" + strings.TrimPrefix(h.BaseURL, "http") + "/ws?orchestrationProtocol=2&wsTicket=" + url.QueryEscape(ticket)
 	ws, resp, errDial := d.DialContext(ctx, address, nil)
 	if errDial != nil {

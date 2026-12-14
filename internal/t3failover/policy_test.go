@@ -3,35 +3,44 @@ package t3failover
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestConfig(t *testing.T) {
 	const good = `{"healthAddr":"127.0.0.1:8322","stateDir":"state","poolUrl":"http://localhost:8321","hosts":[{"name":"bee","baseUrl":"https://bee","tokenFile":"token","accounts":[{"instanceId":"a","email":"A@example.org"},{"instanceId":"b","email":"b@example.org"}]}]}`
 	for _, tc := range []struct {
-		name, before, after string
-		config, token       os.FileMode
+		name, path, raw string
+		config, token   os.FileMode
 	}{
 		{"valid", "", "", 0600, 0600},
 		{"config mode", "", "", 0644, 0600}, {"token mode", "", "", 0600, 0640},
-		{"loopback", "127.0.0.1", "0.0.0.0", 0600, 0600},
-		{"blank host", `"bee"`, `" "`, 0600, 0600},
-		{"duplicate host", `}]}]}`, `}]},{"name":"bee","baseUrl":"http://b","tokenFile":"token","accounts":[{"instanceId":"x","email":"e"}]}]}`, 0600, 0600},
-		{"duplicate instance", `"b"`, `"a"`, 0600, 0600},
-		{"duplicate email", "b@example.org", " a@example.org ", 0600, 0600},
-		{"bad host", "https://bee", "https://", 0600, 0600},
-		{"bad pool", "http://localhost", "file://localhost", 0600, 0600},
-		{"empty accounts", `[{"instanceId":"a","email":"A@example.org"},{"instanceId":"b","email":"b@example.org"}]`, `[]`, 0600, 0600},
+		{"loopback", "healthAddr", `"0.0.0.0:8322"`, 0600, 0600},
+		{"blank host", "hosts.0.name", `" "`, 0600, 0600},
+		{"duplicate host", "hosts.1", `{"name":"bee","baseUrl":"http://b","tokenFile":"token","accounts":[{"instanceId":"x","email":"e"}]}`, 0600, 0600},
+		{"duplicate instance", "hosts.0.accounts.1.instanceId", `"a"`, 0600, 0600},
+		{"duplicate email", "hosts.0.accounts.1.email", `" a@example.org "`, 0600, 0600},
+		{"bad host", "hosts.0.baseUrl", `"https://"`, 0600, 0600},
+		{"bad pool", "poolUrl", `"file://localhost:8321"`, 0600, 0600},
+		{"empty accounts", "hosts.0.accounts", `[]`, 0600, 0600},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.HasSuffix(tc.name, " mode") {
+				t.Skip("POSIX file modes")
+			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "config")
 			token := filepath.Join(dir, "token")
-			for file, content := range map[string]string{path: strings.Replace(good, tc.before, tc.after, 1), token: "abc"} {
+			doc := ojson.NewDocString(good)
+			if tc.path != "" && doc.SetRaw(tc.path, tc.raw) != nil {
+				t.Fatal("fixture")
+			}
+			for file, content := range map[string]string{path: doc.String(), token: "abc"} {
 				if err := os.WriteFile(file, []byte(content), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -146,13 +155,17 @@ func TestEligibility(t *testing.T) {
 func TestIntent(t *testing.T) {
 	_, p := failure()
 	r := p.Runs[0]
-	b := newIntent("host", "thread", r, Account{"b", "eb"})
-	c := newIntent("host", "thread", r, Account{"c", "ec"})
+	b := newIntent("host", "thread", r, "gemini-x", Account{"b", "eb"})
+	c := newIntent("host", "thread", r, "gemini-x", Account{"c", "ec"})
 	if b.CommandID != c.CommandID || b.MessageID != c.MessageID || b.MessageID == b.CommandID || string(b.ModelSelectionRaw) != `{"instanceId":"b","model":"gemini-x","options":{"z":false,"a":1}}` {
 		t.Fatal("unstable IDs or changed model options")
 	}
+	r.ModelSelection.Model = "antigravity-default"
+	if got := string(newIntent("host", "thread", r, "gemini-x", Account{"b", "eb"}).ModelSelectionRaw); got != `{"instanceId":"b","model":"gemini-x","options":{"z":false,"a":1}}` {
+		t.Fatal("dispatched model alias", got)
+	}
 	r.ModelSelection.Options = nil
-	if strings.Contains(string(newIntent("host", "thread", r, Account{"b", "eb"}).ModelSelectionRaw), "options") {
+	if strings.Contains(string(newIntent("host", "thread", r, "gemini-x", Account{"b", "eb"}).ModelSelectionRaw), "options") {
 		t.Error("added options")
 	}
 }

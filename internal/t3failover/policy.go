@@ -50,11 +50,14 @@ type thread struct {
 	Lineage                                                                      struct{ RelationshipToParent string }
 }
 
+func (t thread) retired() bool {
+	return t.ArchivedAt != nil || t.SettledOverride == "settled" || t.Lineage.RelationshipToParent == "subagent" || t.DelegatedFrom != nil
+}
+
 func (t thread) eligible(now time.Time) bool {
 	return t.ID != "" && t.Status == "failed" && t.LastErrorClass == "usage_limit" && t.LatestRunID != "" &&
-		t.ActiveRunID == nil && t.ArchivedAt == nil && t.SettledOverride != "settled" && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now)) &&
-		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && len(t.PendingBackgroundTasks) == 0 && t.RunningSubagentCount == 0 &&
-		t.Lineage.RelationshipToParent != "subagent" && t.DelegatedFrom == nil
+		t.ActiveRunID == nil && !t.retired() && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now)) &&
+		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && len(t.PendingBackgroundTasks) == 0 && t.RunningSubagentCount == 0
 }
 
 type run struct {

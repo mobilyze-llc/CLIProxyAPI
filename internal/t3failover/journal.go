@@ -38,10 +38,11 @@ func key(host, id, runID string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
-func newIntent(host, id string, r run, a Account) intent {
+func newIntent(host, id string, r run, slug string, a Account) intent {
 	hash := key(host, id, r.ID)
 	s := r.ModelSelection
 	s.InstanceID = a.InstanceID
+	s.Model = slug
 	raw, _ := json.Marshal(s)
 	return intent{"t3-agy-failover-cmd:" + hash, "t3-agy-failover-msg:" + hash, a.InstanceID, a.Email, raw, "pending"}
 }
@@ -85,12 +86,20 @@ func (d journalData) valid() bool {
 
 func openJournal(dir string) *journal {
 	j := &journal{path: filepath.Join(dir, "journal.json"), failed: true}
-	if os.MkdirAll(dir, 0700) != nil {
+	dirs := []string{dir}
+	for {
+		if _, errStat := os.Lstat(dirs[0]); !os.IsNotExist(errStat) {
+			break
+		}
+		dirs = append([]string{filepath.Dir(dirs[0])}, dirs...)
+	}
+	if os.MkdirAll(dir, 0700) != nil || !checkPrivateDir(dir) {
 		return j
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-		return j
+	for _, d := range dirs {
+		if syncDir(d) != nil {
+			return j
+		}
 	}
 	if _, errStat := os.Lstat(j.path); os.IsNotExist(errStat) {
 		j.data = journalData{1, map[string]episode{}}
@@ -127,16 +136,7 @@ func (j *journal) write() error {
 	if errRename := os.Rename(f.Name(), j.path); errRename != nil {
 		return errRename
 	}
-	parent, errOpen := os.Open(dir)
-	if errOpen != nil {
-		return errOpen
-	}
-	errSync := parent.Sync()
-	errParent := parent.Close()
-	if errSync != nil {
-		return errSync
-	}
-	return errParent
+	return syncDir(dir)
 }
 
 func (j *journal) healthy() bool {

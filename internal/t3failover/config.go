@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,14 +26,6 @@ type Host struct {
 }
 
 type Account struct{ InstanceID, Email string }
-
-func privateFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return nil, errors.New("expected private regular file with mode 0600")
-	}
-	return os.ReadFile(path)
-}
 
 func validURL(raw string) bool {
 	u, err := url.Parse(raw)

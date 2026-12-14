@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/sirupsen/logrus"
 )
@@ -356,7 +357,11 @@ func TestDelayedReread(t *testing.T) {
 				f.amounts["a"] = 0
 			}
 			if tc == "new guest" {
-				f.shell = strings.Replace(shellA, `"id"`, `"pendingGuestMessageCount":1,"id"`, 1)
+				doc := ojson.NewDocString(shellA)
+				if doc.Set("pendingGuestMessageCount", 1) != nil {
+					t.Fatal("fixture")
+				}
+				f.shell = doc.String()
 			}
 			f.mu.Unlock()
 			f.resume <- struct{}{}
@@ -419,7 +424,7 @@ func TestRestart(t *testing.T) {
 	for _, state := range []string{"pending", "dispatched", "confirmed", "unavailable"} {
 		t.Run(state, func(t *testing.T) {
 			f := newFixture(t)
-			i := newIntent("bee", "thread", f.p.Runs[0], f.cfg.Hosts[0].Accounts[1])
+			i := newIntent("bee", "thread", f.p.Runs[0], "gemini-x", f.cfg.Hosts[0].Accounts[1])
 			if state != "pending" {
 				i.State = "dispatched"
 			}
@@ -485,6 +490,7 @@ func TestReconnect(t *testing.T) {
 	f.start()
 	f.snapshot(historical)
 	f.chunk(`{"kind":"cursor","sequence":42}`)
+	f.until(200, `"verifiedAccounts":2`)
 	f.mu.Lock()
 	if errClose := f.ws.Close(); errClose != nil {
 		t.Error(errClose)
