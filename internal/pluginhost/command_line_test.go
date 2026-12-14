@@ -171,68 +171,51 @@ func TestExecuteCommandLinePersistsReturnedAuths(t *testing.T) {
 	}
 }
 
-func TestExecuteCommandLineRequiresJSONFileNameForUnboundAuths(t *testing.T) {
-	tests := []struct {
-		name      string
-		auths     []pluginapi.AuthData
-		wantExit  int
-		wantPaths []string
-	}{
-		{
-			name:      "json id with empty filename",
-			auths:     []pluginapi.AuthData{{Provider: "xiaoyiwork", ID: "step-4dfe33e3.json", StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"secret"}`)}},
-			wantExit:  0,
-			wantPaths: []string{"step-4dfe33e3.json"},
-		},
-		{
-			name: "batch with an extensionless id saves nothing",
-			auths: []pluginapi.AuthData{
-				{Provider: "xiaoyiwork", ID: "first.json", StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"first"}`)},
-				{Provider: "xiaoyiwork", ID: "step-4dfe33e3", StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"secret"}`)},
-			},
-			wantExit: 1,
+func TestExecuteCommandLinePersistsAuthWithEmptyFileNameAsJSON(t *testing.T) {
+	authDir := t.TempDir()
+	store := &commandLineAuthStore{}
+	origStore := sdkAuth.GetTokenStore()
+	sdkAuth.RegisterTokenStore(store)
+	defer sdkAuth.RegisterTokenStore(origStore)
+
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	flagSet.SetOutput(&bytes.Buffer{})
+	plugin := &commandLinePluginDouble{
+		flags: []pluginapi.CommandLineFlag{{
+			Name: "plugin-login",
+			Type: "bool",
+		}},
+		response: pluginapi.CommandLineExecutionResponse{
+			Auths: []pluginapi.AuthData{{
+				Provider:    "xiaoyiwork",
+				ID:          "step-4dfe33e3",
+				FileName:    "",
+				StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"secret"}`),
+			}},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			authDir := t.TempDir()
-			store := &commandLineAuthStore{}
-			origStore := sdkAuth.GetTokenStore()
-			sdkAuth.RegisterTokenStore(store)
-			defer sdkAuth.RegisterTokenStore(origStore)
+	host := newHostWithRecords(capabilityRecord{
+		id:     "xiaoyiwork",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{CommandLinePlugin: plugin}},
+	})
+	host.runtimeConfig = &config.Config{AuthDir: authDir}
+	host.RegisterCommandLineFlags(context.Background(), flagSet)
 
-			flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-			flagSet.SetOutput(&bytes.Buffer{})
-			plugin := &commandLinePluginDouble{
-				flags: []pluginapi.CommandLineFlag{{
-					Name: "plugin-login",
-					Type: "bool",
-				}},
-				response: pluginapi.CommandLineExecutionResponse{Auths: tt.auths},
-			}
-			host := newHostWithRecords(capabilityRecord{
-				id:     "xiaoyiwork",
-				plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{CommandLinePlugin: plugin}},
-			})
-			host.runtimeConfig = &config.Config{AuthDir: authDir}
-			host.RegisterCommandLineFlags(context.Background(), flagSet)
-
-			if errParse := flagSet.Parse([]string{"-plugin-login"}); errParse != nil {
-				t.Fatalf("Parse() error = %v", errParse)
-			}
-			exitCode, handled := host.ExecuteCommandLine(context.Background(), "cliproxy", []string{"-plugin-login"}, "/tmp/config.yaml", flagSet)
-			if !handled || exitCode != tt.wantExit {
-				t.Fatalf("ExecuteCommandLine() = (%d, %v), want (%d, true)", exitCode, handled, tt.wantExit)
-			}
-			if len(store.paths) != len(tt.wantPaths) {
-				t.Fatalf("saved paths = %v, want %v", store.paths, tt.wantPaths)
-			}
-			for index, name := range tt.wantPaths {
-				if store.paths[index] != filepath.Join(authDir, name) {
-					t.Fatalf("saved path %d = %q, want %q", index, store.paths[index], filepath.Join(authDir, name))
-				}
-			}
-		})
+	if errParse := flagSet.Parse([]string{"-plugin-login"}); errParse != nil {
+		t.Fatalf("Parse() error = %v", errParse)
+	}
+	exitCode, handled := host.ExecuteCommandLine(context.Background(), "cliproxy", []string{"-plugin-login"}, "/tmp/config.yaml", flagSet)
+	if !handled || exitCode != 0 {
+		t.Fatalf("ExecuteCommandLine() = (%d, %v), want (0, true)", exitCode, handled)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("saved auths = %d, want 1", len(store.saved))
+	}
+	if store.saved[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("saved FileName = %q, want step-4dfe33e3.json", store.saved[0].FileName)
+	}
+	if store.paths[0] != filepath.Join(authDir, "step-4dfe33e3.json") {
+		t.Fatalf("saved path = %q, want %q", store.paths[0], filepath.Join(authDir, "step-4dfe33e3.json"))
 	}
 }
 
@@ -263,11 +246,7 @@ func (s *commandLineAuthStore) List(context.Context) ([]*coreauth.Auth, error) {
 
 func (s *commandLineAuthStore) Save(_ context.Context, auth *coreauth.Auth) (string, error) {
 	s.saved = append(s.saved, auth.Clone())
-	name := auth.FileName
-	if name == "" {
-		name = auth.ID
-	}
-	path := filepath.Join(s.baseDir, name)
+	path := filepath.Join(s.baseDir, auth.FileName)
 	s.paths = append(s.paths, path)
 	return path, nil
 }

@@ -438,54 +438,39 @@ func (h *Handler) tokenStoreWithBaseDir() coreauth.Store {
 	return store
 }
 
-func (h *Handler) loginAuthPath(record *coreauth.Auth) (string, error) {
-	return coreauth.StoreAuthPath(h.tokenStoreWithBaseDir(), record, h.currentHandlerAuthDir())
-}
-
-func (h *Handler) readLoginAuthFile(path string) ([]byte, error) {
-	dir := h.currentHandlerAuthDir()
-	if strings.TrimSpace(dir) == "" {
-		return nil, errors.New("auth directory not configured")
-	}
-	base, errBase := filepath.Abs(dir)
-	if errBase != nil {
-		return nil, errBase
-	}
-	target, errTarget := filepath.Abs(path)
-	if errTarget != nil {
-		return nil, errTarget
-	}
-	rel, errRel := filepath.Rel(base, target)
-	if errRel != nil || !filepath.IsLocal(rel) {
-		return nil, errors.New("login destination outside auth directory")
-	}
-	root, errOpen := os.OpenRoot(base)
-	if errOpen != nil {
-		return nil, errOpen
-	}
-	data, errRead := root.ReadFile(rel)
-	if errClose := root.Close(); errClose != nil {
-		return nil, errClose
-	}
-	return data, errRead
-}
-
-func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) error {
+func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 	if h == nil || record == nil {
-		return nil
+		return
 	}
 	var existingMap map[string]any
 
-	fullPath, errPath := h.loginAuthPath(record)
-	if errPath != nil {
-		return errPath
-	}
-	raw, errRead := h.readLoginAuthFile(fullPath)
-	if errRead != nil && !errors.Is(errRead, os.ErrNotExist) {
-		return fmt.Errorf("read existing login metadata: %w", errRead)
-	}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &existingMap)
+	if cfg := h.configSnapshot(); cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+		fullPath := ""
+		if record.Attributes != nil {
+			fullPath = strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+		}
+		if fullPath == "" {
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
+			if targetFile == "" {
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
+			}
+			if targetFile != "" {
+				fullPath = filepath.Join(cfg.AuthDir, targetFile)
+			}
+		}
+		if fullPath != "" {
+			var canonicalMap map[string]any
+			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+				_ = json.Unmarshal(raw, &canonicalMap)
+			}
+			var legacyMap map[string]any
+			if legacyPath := coreauth.LegacyExtensionlessAuthPath(record, fullPath, cfg.AuthDir, ""); legacyPath != "" {
+				if legacyRaw, errLegacyRead := os.ReadFile(legacyPath); errLegacyRead == nil && len(legacyRaw) > 0 {
+					_ = json.Unmarshal(legacyRaw, &legacyMap)
+				}
+			}
+			existingMap = coreauth.OverlayAuthMetadataMaps(canonicalMap, legacyMap)
+		}
 	}
 
 	if existingMap == nil && h.authManager != nil {
@@ -504,7 +489,6 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) error {
 	if len(existingMap) > 0 {
 		coreauth.MergeExistingAuthMetadata(record, existingMap)
 	}
-	return nil
 }
 
 type targetedOAuthSaveContextKey struct{}
@@ -598,12 +582,14 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 		}
 	} else {
 		if binding != "" {
-			path, errPath := h.loginAuthPath(record)
-			if errPath != nil {
-				return "", errPath
+			path := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+			if cfg := h.configSnapshot(); path == "" && cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+				path = filepath.Join(cfg.AuthDir, record.FileName)
 			}
-			if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
-				return "", errOwner
+			if path != "" {
+				if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
+					return "", errOwner
+				}
 			}
 			if h.authManager != nil {
 				if existing, ok := h.authManager.GetByID(record.ID); ok && existing != nil {
@@ -613,9 +599,7 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				}
 			}
 		}
-		if errMerge := h.mergeExistingAuthFileMetadata(record); errMerge != nil {
-			return "", errMerge
-		}
+		h.mergeExistingAuthFileMetadata(record)
 		if binding != "" && metadataStringValue(record.Metadata, "paid_tier") == "" {
 			delete(record.Metadata, "paid_tier")
 		}

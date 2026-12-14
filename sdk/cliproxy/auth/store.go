@@ -30,48 +30,6 @@ type Store interface {
 	Delete(ctx context.Context, id string) error
 }
 
-// AuthPathResolver is implemented by stores that choose credential destinations themselves.
-type AuthPathResolver interface {
-	ResolveAuthPath(auth *Auth) (string, error)
-}
-
-// StoreAuthPath returns the destination store writes for auth, using
-// ResolveAuthPath with baseDir when store does not implement AuthPathResolver.
-func StoreAuthPath(store Store, auth *Auth, baseDir string) (string, error) {
-	if resolver, ok := store.(AuthPathResolver); ok {
-		return resolver.ResolveAuthPath(auth)
-	}
-	return ResolveAuthPath(auth, baseDir)
-}
-
-// ResolveAuthPath returns the file a file-backed store writes for auth: its
-// bound path as given, otherwise its file name or ID joined to baseDir unless absolute.
-func ResolveAuthPath(auth *Auth, baseDir string) (string, error) {
-	if auth == nil {
-		return "", fmt.Errorf("auth is nil")
-	}
-	if p := strings.TrimSpace(auth.Attributes[AttributePath]); p != "" {
-		return p, nil
-	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		if filepath.IsAbs(fileName) || baseDir == "" {
-			return fileName, nil
-		}
-		return filepath.Join(baseDir, fileName), nil
-	}
-	id := strings.TrimSpace(auth.ID)
-	if id == "" {
-		return "", fmt.Errorf("missing id")
-	}
-	if filepath.IsAbs(id) {
-		return id, nil
-	}
-	if baseDir == "" {
-		return "", fmt.Errorf("directory not configured")
-	}
-	return filepath.Join(baseDir, id), nil
-}
-
 // EnsureAuthJSONFileName normalizes a persisted auth filename so it ends with
 // the .json extension expected by stores, watchers, and management endpoints.
 func EnsureAuthJSONFileName(name string) string {

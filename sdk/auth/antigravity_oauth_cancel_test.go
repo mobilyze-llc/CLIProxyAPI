@@ -48,7 +48,6 @@ func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 	if errWrongState != nil {
 		t.Fatal(errWrongState)
 	}
-	_, _ = io.Copy(io.Discard, wrongState.Body)
 	if errClose := wrongState.Body.Close(); errClose != nil {
 		t.Fatal(errClose)
 	}

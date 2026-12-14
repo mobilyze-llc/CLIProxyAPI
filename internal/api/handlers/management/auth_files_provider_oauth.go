@@ -504,7 +504,7 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 	}
 	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
 	gotOrgID := authIdentityOrganizationID(record)
-	candidateFileName := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 
 	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
 		return false
@@ -1515,6 +1515,10 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					return
 				}
 				records := pluginLoginPollAuthsWithProvider(host, provider, resp)
+				authDir := h.currentHandlerAuthDir()
+				for _, record := range records {
+					coreauth.NormalizePluginPersistFileName(authDir, record)
+				}
 				if len(records) == 0 {
 					FailOAuthSessionCommit(state, "Authentication failed")
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authentication failed"})
@@ -1529,12 +1533,6 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 						return
 					}
 					ctx = withTargetedOAuthSave(ctx)
-				}
-				if errName := pluginhost.ValidateLoginAuthFileNames(h.tokenStoreWithBaseDir(), records); errName != nil {
-					log.WithError(errName).WithField("provider", provider).Error("refused plugin auth tokens without a .json file name")
-					FailOAuthSessionCommit(state, errName.Error())
-					c.JSON(http.StatusOK, gin.H{"status": "error", "error": errName.Error()})
-					return
 				}
 				var hadPrevAuth bool
 				var prevVersion uint64
@@ -1922,6 +1920,28 @@ type savedPluginRecordRollback struct {
 	record             *coreauth.Auth
 }
 
+func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
+	if h == nil || record == nil {
+		return ""
+	}
+	if record.Attributes != nil {
+		if p := strings.TrimSpace(record.Attributes[coreauth.AttributePath]); p != "" {
+			return p
+		}
+	}
+	name := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
+	if name == "" {
+		return ""
+	}
+	if filepath.IsAbs(name) {
+		return name
+	}
+	if cfg := h.configSnapshot(); cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+		return filepath.Join(cfg.AuthDir, name)
+	}
+	return ""
+}
+
 func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreauth.Auth) error {
 	if h != nil {
 		h.pluginLoginSaveMu.Lock()
@@ -1930,18 +1950,16 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 	rollbacks := make([]savedPluginRecordRollback, 0, len(records))
 	for _, record := range records {
 		var rb savedPluginRecordRollback
-		candidatePath, errPath := h.loginAuthPath(record)
-		if errPath != nil {
-			h.rollbackSavedPluginLoginRecords(ctx, rollbacks)
-			return errPath
-		}
-		prevBytes, errRead := h.readLoginAuthFile(candidatePath)
-		if errRead == nil {
-			rb.existedOnDisk = true
-			rb.prevDiskBytes = prevBytes
-		} else if !os.IsNotExist(errRead) {
-			h.rollbackSavedPluginLoginRecords(ctx, rollbacks)
-			return fmt.Errorf("read existing auth file %s: %w", candidatePath, errRead)
+		candidatePath := h.candidatePluginRecordPath(record)
+		if candidatePath != "" {
+			prevBytes, errRead := os.ReadFile(candidatePath)
+			if errRead == nil {
+				rb.existedOnDisk = true
+				rb.prevDiskBytes = prevBytes
+			} else if !os.IsNotExist(errRead) {
+				h.rollbackSavedPluginLoginRecords(ctx, rollbacks)
+				return fmt.Errorf("read existing auth file %s: %w", candidatePath, errRead)
+			}
 		}
 		if h != nil && h.authManager != nil && record != nil {
 			if recID := strings.TrimSpace(record.ID); recID != "" {

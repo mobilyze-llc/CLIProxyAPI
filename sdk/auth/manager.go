@@ -115,13 +115,23 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {
-			fullPath, errPath := coreauth.StoreAuthPath(m.store, record, cfg.AuthDir)
-			if errPath != nil {
-				return record, "", errPath
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
+			if targetFile == "" {
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
 			}
-			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-				var existingMap map[string]any
-				if errUnmarshal := json.Unmarshal(raw, &existingMap); errUnmarshal == nil && len(existingMap) > 0 {
+			if targetFile != "" {
+				fullPath := filepath.Join(cfg.AuthDir, targetFile)
+				var canonicalMap map[string]any
+				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
+					_ = json.Unmarshal(raw, &canonicalMap)
+				}
+				var legacyMap map[string]any
+				if legacyPath := coreauth.LegacyExtensionlessAuthPath(record, fullPath, cfg.AuthDir, ""); legacyPath != "" {
+					if legacyRaw, errLegacyRead := os.ReadFile(legacyPath); errLegacyRead == nil && len(legacyRaw) > 0 {
+						_ = json.Unmarshal(legacyRaw, &legacyMap)
+					}
+				}
+				if existingMap := coreauth.OverlayAuthMetadataMaps(canonicalMap, legacyMap); len(existingMap) > 0 {
 					coreauth.MergeExistingAuthMetadata(record, existingMap)
 				}
 			}
