@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, sep } from 'node:path';
@@ -339,7 +339,7 @@ class ToolSession {
         const error = this.capture(params);
         if (error) {
           this.error = error;
-          send(response, 200, { ...reply, error: { code: -32602, message: redact(error) } });
+          send(response, 200, { ...reply, error: { code: -32602, message: 'invalid tool arguments' } });
           return;
         }
         result = { content: [{ type: 'text', text: 'OK' }] };
@@ -1317,7 +1317,9 @@ async function generate(
     else await plain(worker, response, sessionId, turn, stream, () => cancelled, usage, now, tools);
   } catch (error) {
     if (cancelled) return;
-    if (!response.headersSent) sendError(response, httpError(error));
+    if (!response.headersSent) {
+      sendError(response, tools?.error && !(error instanceof HttpError) ? new HttpError(502, tools.error) : httpError(error));
+    }
     else response.destroy(error instanceof Error ? error : new Error(String(error)));
   } finally {
     revoke();
@@ -1920,7 +1922,13 @@ export async function startPool(config: PoolConfig, now: () => number = Date.now
     await mkdir(hooks, { recursive: true });
     const command = `printf '{"terminationBehavior":"terminate"}'`;
     await writeFile(join(hooks, 'hooks.json'), JSON.stringify({ stop: { PostInvocation: [{ type: 'command', command }] } }));
-    const mcp = join(home, '.gemini', 'antigravity-cli', 'mcp');
+    const appData = join(home, '.gemini', 'antigravity-cli');
+    await mkdir(appData, { recursive: true });
+    if ((await realpath(appData)) !== join(await realpath(home), '.gemini', 'antigravity-cli')) {
+      throw new Error(appData + ' resolves outside ' + home);
+    }
+    const mcp = join(appData, 'mcp');
+    if (!(await lstat(mcp).catch(() => undefined))?.isDirectory()) await rm(mcp, { force: true });
     await mkdir(mcp, { recursive: true });
     await chmod(mcp, 0o700);
     for (const entry of await readdir(mcp)) await rm(join(mcp, entry), { recursive: true, force: true });
