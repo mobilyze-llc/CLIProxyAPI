@@ -87,13 +87,32 @@ func CheckInferredAuthJSON(auth *Auth, existing []byte) error {
 	return nil
 }
 
-// CheckInferredAuthJSONFile applies CheckInferredAuthJSON to the file at path
-// when it exists. An unreadable file returns ErrInferredAuthFileConflict.
-func CheckInferredAuthJSONFile(auth *Auth, path string) error {
+// CheckInferredAuthJSONFile checks inferred paths within the store directory.
+// An unreadable target or a path outside baseDir returns ErrInferredAuthFileConflict.
+func CheckInferredAuthJSONFile(auth *Auth, baseDir, path string) error {
 	if !HasInferredAuthJSONName(auth) {
 		return nil
 	}
-	existing, errRead := os.ReadFile(path)
+	dir, errDir := filepath.Abs(baseDir)
+	target, errTarget := filepath.Abs(path)
+	if errDir != nil || errTarget != nil {
+		return ErrInferredAuthFileConflict
+	}
+	rel, errRel := filepath.Rel(dir, target)
+	if errRel != nil || !filepath.IsLocal(rel) {
+		return ErrInferredAuthFileConflict
+	}
+	root, errOpen := os.OpenRoot(dir)
+	if errors.Is(errOpen, os.ErrNotExist) {
+		return nil
+	}
+	if errOpen != nil {
+		return ErrInferredAuthFileConflict
+	}
+	existing, errRead := root.ReadFile(rel)
+	if errClose := root.Close(); errClose != nil {
+		return ErrInferredAuthFileConflict
+	}
 	if errors.Is(errRead, os.ErrNotExist) {
 		return nil
 	}

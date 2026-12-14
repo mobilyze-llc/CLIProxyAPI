@@ -342,7 +342,7 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	if err = s.ensureRepositoryContextLocked(ctx); err != nil {
 		return "", err
 	}
-	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, s.baseDirSnapshot(), path); errInferred != nil {
 		return "", fmt.Errorf("auth filestore: %w: %s", errInferred, path)
 	}
 	relPath, errRel := s.relativeToRepo(path)

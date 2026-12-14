@@ -104,7 +104,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, s.baseDirSnapshot(), path); errInferred != nil {
 		return "", fmt.Errorf("auth filestore: %w: %s", errInferred, path)
 	}
 

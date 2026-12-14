@@ -205,7 +205,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, path); errInferred != nil {
+	if errInferred := cliproxyauth.CheckInferredAuthJSONFile(auth, s.authDir, path); errInferred != nil {
 		return "", fmt.Errorf("object store: %w: %s", errInferred, path)
 	}
 
