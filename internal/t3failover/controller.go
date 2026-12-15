@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/sirupsen/logrus"
 )
 
 const poolInterval = 30 * time.Second
@@ -124,6 +125,7 @@ func (w *watcher) watch(ctx context.Context) {
 			}
 		}
 		if errors.Is(err, ErrAuthBlocked) || errors.Is(err, ErrProtocolBlocked) {
+			logrus.WithFields(logrus.Fields{"host": w.Name, "reason": err.Error()}).Error("host halted")
 			w.change(w.Name, func(h *hostHealth) { h.State = err.Error(); h.Reason = h.State })
 			return
 		}
