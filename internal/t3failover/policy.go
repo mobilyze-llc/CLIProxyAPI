@@ -32,8 +32,12 @@ func (p provider) identity(a Account) (bool, string) {
 	return email != "", ""
 }
 
+func (p provider) ready() bool {
+	return (p.Status == "ready" || p.Status == "warning") && p.Availability != "unavailable"
+}
+
 func (p provider) supports(slug string) bool {
-	return (p.Status == "ready" || p.Status == "warning") && p.Availability != "unavailable" && slices.ContainsFunc(p.Models, func(m model) bool { return m.Slug == slug })
+	return p.ready() && slices.ContainsFunc(p.Models, func(m model) bool { return m.Slug == slug })
 }
 
 type selection struct {

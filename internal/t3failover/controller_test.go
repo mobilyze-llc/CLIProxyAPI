@@ -39,30 +39,40 @@ type command struct {
 	ModelSelection                                                                                   selection
 }
 
+type delay struct {
+	duration time.Duration
+	resume   chan struct{}
+}
+
 type fixture struct {
-	t                                                    *testing.T
-	cfg                                                  Config
-	ctl                                                  *Controller
-	server                                               *httptest.Server
-	health                                               *httptest.Server
-	ctx                                                  context.Context
-	mu                                                   sync.Mutex
-	ws                                                   *websocket.Conn
-	shell                                                string
-	p                                                    projection
-	readyB                                               bool
-	amounts                                              map[string]float64
-	usageReads, checks, reconciles, updates, connections int
-	commands                                             chan command
-	acks                                                 chan string
-	delays                                               chan time.Duration
-	resume                                               chan struct{}
+	configs                                               chan struct{}
+	t                                                     *testing.T
+	cfg                                                   Config
+	ctl                                                   *Controller
+	server                                                *httptest.Server
+	health                                                *httptest.Server
+	ctx                                                   context.Context
+	mu                                                    sync.Mutex
+	ws                                                    *websocket.Conn
+	shell                                                 string
+	p                                                     projection
+	readyB                                                bool
+	amounts                                               map[string]float64
+	sourceReads, checks, reconciles, updates, connections int
+	settings                                              string
+	denied                                                string
+	reads                                                 chan struct{}
+	patches                                               chan json.RawMessage
+	commands                                              chan command
+	acks                                                  chan string
+	delays                                                chan delay
+	tick                                                  chan struct{}
 }
 
 func newFixture(t *testing.T) *fixture {
 	_, p := failure()
 	f := &fixture{t: t, p: p, shell: shellA, readyB: true, amounts: map[string]float64{"a": 0, "b": .25, "c": .5},
-		commands: make(chan command, 8), acks: make(chan string, 16), delays: make(chan time.Duration, 8), resume: make(chan struct{}, 8)}
+		commands: make(chan command, 8), acks: make(chan string, 16), delays: make(chan delay, 8), settings: "{}", configs: make(chan struct{}, 32), reads: make(chan struct{}, 16), patches: make(chan json.RawMessage, 8)}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.server.Close)
 	host := Host{Name: "bee", BaseURL: f.server.URL, token: secrets, Accounts: []Account{{"a", "a@sentinel.test"}, {"b", "b@sentinel.test"}, {"c", "c@sentinel.test"}}}
@@ -76,13 +86,14 @@ func (f *fixture) start() {
 	f.ctl = New(f.cfg)
 	f.ctl.jitter = func(d time.Duration) time.Duration { return d }
 	f.ctl.wait = func(ctx context.Context, d time.Duration) bool {
+		resume := make(chan struct{})
 		select {
-		case f.delays <- d:
+		case f.delays <- delay{d, resume}:
 		case <-ctx.Done():
 			return false
 		}
 		select {
-		case <-f.resume:
+		case <-resume:
 			return true
 		case <-ctx.Done():
 			return false
@@ -100,7 +111,13 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		ready := f.readyB
 		f.mu.Unlock()
-		fmt.Fprintf(w, `{"accounts":[{"email":"a@sentinel.test","ready":true},{"email":"b@sentinel.test","ready":%t},{"email":"c@sentinel.test","ready":true}]}`, ready)
+		doc := ojson.NewDocString(`{"accounts":[{"email":"a@sentinel.test","ready":true},{"email":"b@sentinel.test"},{"email":"c@sentinel.test","ready":true}]}`)
+		if doc.Set("accounts.1.ready", ready) != nil {
+			f.t.Error("bad health fixture")
+		}
+		if _, err := doc.WriteTo(w); err != nil {
+			f.t.Error(err)
+		}
 	case "/usage":
 		email := r.Header.Get("X-Agy-Account")
 		if r.URL.RawQuery != "includeDisabled=1" || !strings.HasSuffix(email, "@sentinel.test") {
@@ -110,12 +127,20 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		amount, ok := f.amounts[strings.TrimSuffix(email, "@sentinel.test")]
-		f.usageReads++
+		if email == "a@sentinel.test" {
+			f.sourceReads++
+		}
 		f.mu.Unlock()
 		if !ok {
 			f.t.Error("unknown account")
 		}
-		fmt.Fprintf(w, `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":%g}]}]}`, amount)
+		doc := ojson.NewDocString(`{"groups":[{"buckets":[{"bucketId":"gemini-5h"},{"bucketId":"gemini-weekly","remainingFraction":0.8}]}]}`)
+		if doc.Set("groups.0.buckets.0.remainingFraction", amount) != nil {
+			f.t.Error("bad usage fixture")
+		}
+		if _, err := doc.WriteTo(w); err != nil {
+			f.t.Error(err)
+		}
 	case "/api/auth/websocket-ticket":
 		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+secrets {
 			f.t.Error("invalid ticket request")
@@ -211,7 +236,11 @@ func (f *fixture) handle(raw []byte) {
 		}
 		answer = string(data)
 	case "orchestration.getThreadFamily":
-		answer = `{"threads":[` + historical + "," + f.shell + `]}`
+		doc := ojson.NewDocString(`{"threads":[]}`)
+		if doc.SetRaw("threads.0", historical) != nil || doc.SetRaw("threads.1", f.shell) != nil {
+			f.t.Error("bad thread family")
+		}
+		answer = doc.String()
 	case "orchestration.dispatchCommand":
 		var cmd command
 		if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.Type != "message.dispatch" || cmd.CreatedBy != "user" || cmd.CreationSource != "web" || cmd.Text != "Continue where you left off." || cmd.Attachments == nil || cmd.DispatchMode.Type != "start_immediately" || cmd.ThreadID != "thread" || string(cmd.ModelSelection.Options) != `{"z":false,"a":1}` {
@@ -222,14 +251,48 @@ func (f *fixture) handle(raw []byte) {
 		}
 		f.commands <- cmd
 		answer = `{"sequence":9}`
+	case "server.getSettings":
+		if string(msg.Payload) != "{}" {
+			f.t.Error("wrong settings request")
+		}
+		answer = f.settings
 	case "server.updateSettings":
 		f.updates++
-		f.t.Error("settings mutation")
+		var req struct{ Patch map[string]json.RawMessage }
+		if json.Unmarshal(msg.Payload, &req) != nil || len(req.Patch) == 0 {
+			f.t.Error("empty settings update")
+		}
+		if msg.Method != f.denied {
+			doc := ojson.NewDocString(f.settings)
+			for field, value := range req.Patch {
+				if doc.SetRawBytes(field, value) != nil {
+					f.t.Error("bad settings patch")
+				}
+			}
+			f.settings = doc.String()
+		}
+		f.patches <- msg.Payload
+		answer = f.settings
 	default:
 		f.t.Error("unexpected RPC")
 	}
 	f.mu.Unlock()
-	f.send(`{"_tag":"Exit","requestId":"` + msg.ID + `","exit":{"_tag":"Success","value":` + answer + `}}`)
+	reply := ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Success"}}`)
+	if msg.Method == f.denied {
+		reply = ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"EnvironmentAuthorizationError","message":"sentinel-token"}}]}}`)
+	} else if reply.SetRaw("exit.value", answer) != nil {
+		f.t.Error("bad reply")
+	}
+	if reply.Set("requestId", msg.ID) != nil {
+		f.t.Error("bad request ID")
+	}
+	f.send(reply.String())
+	switch msg.Method {
+	case "server.getSettings":
+		f.reads <- struct{}{}
+	case "server.getConfig":
+		f.configs <- struct{}{}
+	}
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {
@@ -244,25 +307,50 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-func (f *fixture) chunk(items string) {
+func (f *fixture) chunk(items ...string) {
 	f.t.Helper()
-	f.send(`{"_tag":"Chunk","requestId":"0","values":[` + items + `]}`)
+	doc := ojson.NewDocString(`{"_tag":"Chunk","requestId":"0","values":[]}`)
+	for _, item := range items {
+		if doc.SetRaw("values.-1", item) != nil {
+			f.t.Fatal("bad shell item")
+		}
+	}
+	f.send(doc.String())
 	if receive(f.t, f.acks) != "Ack" {
 		f.t.Fatal("missing ack")
 	}
 }
 
-func (f *fixture) snapshot(rows string) {
+func (f *fixture) snapshot(rows ...string) {
 	f.t.Helper()
 	if receive(f.t, f.acks) != "{}" {
 		f.t.Fatal("expected new subscription")
 	}
-	f.chunk(`{"kind":"snapshot","snapshot":{"snapshotSequence":1,"threads":[` + rows + `]}}`)
+	doc := ojson.NewDocString(`{"kind":"snapshot","snapshot":{"snapshotSequence":1,"threads":[]}}`)
+	for _, row := range rows {
+		if doc.SetRaw("snapshot.threads.-1", row) != nil {
+			f.t.Fatal("bad snapshot")
+		}
+	}
+	f.chunk(doc.String())
+	wait := receive(f.t, f.delays)
+	if wait.duration != poolInterval {
+		f.t.Fatal("wrong steering interval")
+	}
+	f.tick = wait.resume
 }
 
 func (f *fixture) fail() {
 	f.snapshot(historical)
-	f.chunk(`{"kind":"thread.updated","location":"active","sequence":2,"thread":` + f.shell + `}`)
+	f.threadUpdated(2, f.shell)
+}
+
+func (f *fixture) threadUpdated(sequence int, shell string) {
+	doc := ojson.NewDocString(`{"kind":"thread.updated","location":"active"}`)
+	if doc.Set("sequence", sequence) != nil || doc.SetRaw("thread", shell) != nil {
+		f.t.Fatal("bad thread update")
+	}
+	f.chunk(doc.String())
 }
 
 func (f *fixture) until(status int, want ...string) string {
@@ -367,8 +455,7 @@ func TestThreadRemoved(t *testing.T) {
 		}
 	}
 	f.send(`{"_tag":"Chunk","requestId":"0","values":[{"kind":"thread.patched","threadId":"thread","location":"active","sequence":4,"patch":{"status":"running"}}]}`)
-	receive(t, f.delays)
-	f.resume <- struct{}{}
+	close(receive(t, f.delays).resume)
 	if receive(t, f.acks) != "{}" {
 		t.Fatal("accepted a patch for a removed thread")
 	}
@@ -381,14 +468,14 @@ func TestContinuationChain(t *testing.T) {
 	logs := captureLogs(t)
 	f := newFixture(t)
 	f.start()
-	f.snapshot(historical + `,{"id":"thread","latestRunId":"r","activeRunId":"r","status":"running","providerInstanceId":"a"}`)
+	f.snapshot(historical, `{"id":"thread","latestRunId":"r","activeRunId":"r","status":"running","providerInstanceId":"a"}`)
 	f.send(`{"_tag":"Pong"}`)
 	f.send(`{"_tag":"Ping"}`)
 	if receive(t, f.acks) != "Pong" {
 		t.Fatal("missing pong")
 	}
 	f.until(200, `"verifiedAccounts":2`, `"unverifiedEmailAccounts":1`)
-	f.chunk(`{"kind":"cursor","sequence":2},{"kind":"thread.patched","threadId":"thread","location":"active","sequence":3,"patch":{"activeRunId":null,"status":"failed","lastErrorClass":"usage_limit"}}`)
+	f.chunk(`{"kind":"cursor","sequence":2}`, `{"kind":"thread.patched","threadId":"thread","location":"active","sequence":3,"patch":{"activeRunId":null,"status":"failed","lastErrorClass":"usage_limit"}}`)
 	for i, account := range []string{"b", "c"} {
 		cmd := receive(t, f.commands)
 		if cmd.ModelSelection.InstanceID != account {
@@ -407,10 +494,14 @@ func TestContinuationChain(t *testing.T) {
 		f.p.Runs = append(f.p.Runs, r)
 		f.p.Thread.ProviderInstanceID = account
 		f.p.TurnItems[0].RunID = r.ID
-		f.shell = fmt.Sprintf(`{"id":"thread","status":"failed","lastErrorClass":"usage_limit","latestRunId":"%s","providerInstanceId":"%s"}`, r.ID, account)
+		doc := ojson.NewDocString(shellA)
+		if doc.Set("latestRunId", r.ID) != nil || doc.Set("providerInstanceId", account) != nil {
+			t.Error("bad continuation")
+		}
+		f.shell = doc.String()
 		shell := f.shell
 		f.mu.Unlock()
-		f.chunk(fmt.Sprintf(`{"kind":"thread.updated","sequence":%d,"location":"active","thread":%s}`, 4+i, shell))
+		f.threadUpdated(4+i, shell)
 	}
 	health := f.until(200, `"exhaustedEpisodes":1`)
 	for _, secret := range []string{secrets, "sentinel-text", "sentinel-ticket", "@sentinel.test", f.server.URL} {
@@ -432,7 +523,8 @@ func TestDelayedReread(t *testing.T) {
 			f.amounts["a"] = .4
 			f.start()
 			f.fail()
-			if receive(t, f.delays) != 30*time.Second {
+			wait := receive(t, f.delays)
+			if wait.duration != 30*time.Second {
 				t.Fatal("wrong delay")
 			}
 			f.mu.Lock()
@@ -447,7 +539,7 @@ func TestDelayedReread(t *testing.T) {
 				f.shell = doc.String()
 			}
 			f.mu.Unlock()
-			f.resume <- struct{}{}
+			close(wait.resume)
 			switch tc {
 			case "zero":
 				if receive(t, f.commands).ModelSelection.InstanceID != "b" {
@@ -460,7 +552,7 @@ func TestDelayedReread(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if f.checks < 2 || len(f.delays) != 0 || len(f.commands) != 0 || (tc == "positive" && f.usageReads != 2) {
+			if f.checks < 2 || len(f.delays) != 0 || len(f.commands) != 0 || (tc == "positive" && f.sourceReads != 2) {
 				t.Fatal("unexpected reads or dispatch")
 			}
 		})
@@ -581,29 +673,34 @@ func TestReconnect(t *testing.T) {
 	f.snapshot(historical)
 	f.chunk(`{"kind":"cursor","sequence":42}`)
 	f.until(200, `"verifiedAccounts":2`)
+	receive(t, f.reads)
 	f.mu.Lock()
 	if errClose := f.ws.Close(); errClose != nil {
 		t.Error(errClose)
 	}
 	f.mu.Unlock()
-	if receive(t, f.delays) != time.Second {
+	wait := receive(t, f.delays)
+	if wait.duration != time.Second {
 		t.Fatal("initial backoff")
 	}
-	f.resume <- struct{}{}
+	close(wait.resume)
 	if receive(t, f.acks) != `{"afterSequence":42,"requestCompletionMarker":true}` {
 		t.Fatal("bad resume")
 	}
 	f.send(`{"_tag":"Chunk","requestId":"0","values":[{"kind":"snapshot-required"}]}`)
-	if receive(t, f.delays) != 2*time.Second {
+	wait = receive(t, f.delays)
+	if wait.duration != 2*time.Second {
 		t.Fatal("backoff")
 	}
-	f.resume <- struct{}{}
+	close(wait.resume)
 	f.snapshot(historical)
+	receive(t, f.reads)
 	f.send(`{"_tag":"Exit","requestId":"0","exit":{"_tag":"Success","value":null}}`)
-	if receive(t, f.delays) != time.Second {
+	wait = receive(t, f.delays)
+	if wait.duration != time.Second {
 		t.Fatal("backoff not reset")
 	}
-	f.resume <- struct{}{}
+	close(wait.resume)
 	f.snapshot(historical)
 	f.until(200, "watching")
 }
@@ -612,6 +709,7 @@ func TestBlockedRPC(t *testing.T) {
 	f := newFixture(t)
 	f.start()
 	f.snapshot(historical)
+	receive(t, f.reads)
 	f.send(`{"_tag":"Exit","requestId":"0","exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":"sentinel-text"}}]}}`)
 	health := f.until(503, "blocked_auth")
 	if strings.Contains(health, "sentinel-text") || len(f.delays) != 0 {
@@ -637,14 +735,14 @@ func TestJournalWriteFailure(t *testing.T) {
 	f.amounts["a"] = .5
 	f.start()
 	f.fail()
-	receive(t, f.delays)
+	wait := receive(t, f.delays)
 	if err := os.Rename(f.cfg.StateDir, f.cfg.StateDir+".moved"); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.amounts["a"] = 0
 	f.mu.Unlock()
-	f.resume <- struct{}{}
+	close(wait.resume)
 	f.until(503, `"journalHealthy":false`)
 	if len(f.commands) > 0 {
 		t.Fatal("dispatched without durable intent")
@@ -667,4 +765,122 @@ func TestStaleHealth(t *testing.T) {
 	if strings.Count(body, "quota_unknown") != 100 {
 		t.Fatal("decision history length")
 	}
+}
+
+func TestSteering(t *testing.T) {
+	f := newFixture(t)
+	f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"gemini-x","options":{"z":false,"a":1},"extra":9},"fallbackModelSelection":{"instanceId":"b","model":"default","options":{"effort":"high"}},"favorites":[{"provider":"a","model":"gemini-x","extra":1},{"provider":"codex","model":"gemini-x"},{"provider":"b","model":"gemini-x","extra":2},{"provider":"antigravity_harry","model":"gemini-x"},{"provider":"c","model":"default"}],"other":true}`
+	f.start()
+	f.snapshot(`{"id":"thread","latestRunId":"r","activeRunId":"r","status":"running","providerInstanceId":"a"}`)
+	receive(t, f.reads)
+	patch := ojson.GetBytes(receive(t, f.patches), "patch")
+	if len(patch.Map()) != 3 ||
+		patch.Get("defaultModelSelection").Raw != `{"instanceId":"b","model":"gemini-x","options":{"z":false,"a":1},"extra":9}` ||
+		patch.Get("fallbackModelSelection").Raw != `{"instanceId":"c","model":"default","options":{"effort":"high"}}` ||
+		patch.Get("favorites").Raw != `[{"provider":"b","model":"gemini-x","extra":1},{"provider":"codex","model":"gemini-x"},{"provider":"antigravity_harry","model":"gemini-x"},{"provider":"b","model":"default"}]` {
+		t.Fatalf("unexpected patch %s", patch.Raw)
+	}
+	f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+	receive(t, f.reads)
+	f.mu.Lock()
+	f.amounts["c"] = 0
+	f.mu.Unlock()
+	close(f.tick)
+	receive(t, f.reads)
+	wait := receive(t, f.delays)
+	if wait.duration != poolInterval {
+		t.Fatal("wrong periodic interval")
+	}
+	patch = ojson.GetBytes(receive(t, f.patches), "patch")
+	if len(patch.Map()) != 1 || patch.Get("fallbackModelSelection.instanceId").Str != "b" {
+		t.Fatalf("unexpected periodic patch %s", patch.Raw)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updates != 2 || len(f.delays) != 0 || len(f.commands) != 0 || f.checks != 0 {
+		t.Fatal("redundant write, duplicate timer or active thread change")
+	}
+}
+
+func TestSteeringAfterSwitch(t *testing.T) {
+	f := newFixture(t)
+	f.settings = `{"defaultModelSelection":{"instanceId":"codex","model":"gpt-x"},"fallbackModelSelection":{"instanceId":"claudeAgent","model":"default"},"favorites":[{"provider":"b","model":"gemini-x"},{"provider":"muse_pool","model":"muse-x"}]}`
+	f.start()
+	f.snapshot(historical)
+	receive(t, f.reads)
+	f.mu.Lock()
+	f.amounts["b"] = 0
+	f.mu.Unlock()
+	f.threadUpdated(2, f.shell)
+	if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "c" {
+		t.Fatal("selected a five-hour exhausted account")
+	}
+	receive(t, f.reads)
+	patch := ojson.GetBytes(receive(t, f.patches), "patch")
+	if len(patch.Map()) != 1 || patch.Get("favorites").Raw != `[{"provider":"c","model":"gemini-x"},{"provider":"muse_pool","model":"muse-x"}]` {
+		t.Fatalf("unexpected post-switch patch %s", patch.Raw)
+	}
+}
+
+func TestSteeringUnavailable(t *testing.T) {
+	for _, mode := range []string{"unreachable", "exhausted"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"default"}}`
+			if mode == "unreachable" {
+				server := httptest.NewServer(http.NotFoundHandler())
+				server.Close()
+				f.cfg.PoolURL = server.URL
+			} else {
+				f.amounts["b"], f.amounts["c"] = 0, 0
+			}
+			f.start()
+			f.snapshot(historical)
+			receive(t, f.configs)
+			f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+			receive(t, f.configs)
+			if len(f.patches) != 0 || len(f.reads) != 0 {
+				t.Fatal("accessed settings without an available account")
+			}
+		})
+	}
+}
+
+func TestSteeringDenied(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	f.denied = "server.updateSettings"
+	f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"default"}}`
+	f.p.Runs[0].Ordinal = 2
+	f.p.Runs = append([]run{{ID: "previous", Ordinal: 1, Status: "completed", ProviderInstanceID: "a"}}, f.p.Runs...)
+	f.start()
+	f.snapshot(historical)
+	receive(t, f.reads)
+	receive(t, f.patches)
+	f.until(200, "steering_denied")
+	f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+	close(f.tick)
+	receive(t, f.delays)
+	f.threadUpdated(2, f.shell)
+	if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" || cmd.ManualContinuationOfRunID != "r" {
+		t.Fatal("wrong continuation after settings denial")
+	}
+	health := f.until(200, `"switches":1`, `"state":"watching"`)
+	output := logs.String()
+	if strings.Count(output, `level=error msg="steering disabled" host=bee reason=settings_write_denied`) != 1 || strings.Contains(output+health, secrets) || strings.Contains(output+health, "sentinel-ticket") {
+		t.Fatal("missing, repeated or sensitive denial log")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connections != 1 || f.updates != 1 || len(f.reads) != 0 {
+		t.Fatal("retried steering or reconnected")
+	}
+}
+
+func TestSettingsReadDenied(t *testing.T) {
+	f := newFixture(t)
+	f.denied = "server.getSettings"
+	f.start()
+	f.snapshot(historical)
+	f.until(503, "blocked_auth")
 }

@@ -132,10 +132,20 @@ func (c *rpc) call(ctx context.Context, method string, payload, out any) error {
 	return c.callSend(ctx, ctx, method, payload, out)
 }
 
+type callResult struct {
+	data json.RawMessage
+	err  error
+}
+
+type callWaiter struct {
+	method string
+	ch     chan callResult
+}
+
 func (c *rpc) callSend(sendCtx, waitCtx context.Context, method string, payload, out any) error {
 	id := strconv.FormatUint(c.next.Add(1), 10)
-	ch := make(chan json.RawMessage, 1)
-	c.calls.Store(id, ch)
+	ch := make(chan callResult, 1)
+	c.calls.Store(id, callWaiter{method, ch})
 	defer c.calls.Delete(id)
 	if err := c.write(sendCtx, request{"Request", id, method, payload, []string{}}); err != nil {
 		return err
@@ -143,8 +153,11 @@ func (c *rpc) callSend(sendCtx, waitCtx context.Context, method string, payload,
 	select {
 	case <-waitCtx.Done():
 		return waitCtx.Err()
-	case data := <-ch:
-		if data == nil || (out != nil && json.Unmarshal(data, out) != nil) {
+	case result := <-ch:
+		if result.err != nil {
+			return result.err
+		}
+		if result.data == nil || (out != nil && json.Unmarshal(result.data, out) != nil) {
 			return errRPC
 		}
 		return nil
@@ -201,19 +214,25 @@ func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMess
 				return errAck
 			}
 		case "Exit":
+			value, _ := c.calls.LoadAndDelete(f.RequestID)
+			waiter, _ := value.(callWaiter)
+			result := callResult{data: f.Exit.Value}
+			if f.Exit.Tag != "Success" {
+				result.err = errRPC
+			}
 			for _, cause := range f.Exit.Cause {
 				if cause.Error.Tag == "EnvironmentAuthorizationError" {
-					return ErrAuthBlocked
+					if waiter.method != "server.updateSettings" {
+						return ErrAuthBlocked
+					}
+					result.err = ErrAuthBlocked
 				}
 			}
 			if f.RequestID == "0" {
 				return errSnapshot
 			}
-			if waiter, ok := c.calls.LoadAndDelete(f.RequestID); ok {
-				if f.Exit.Tag != "Success" {
-					f.Exit.Value = nil
-				}
-				waiter.(chan json.RawMessage) <- f.Exit.Value
+			if waiter.ch != nil {
+				waiter.ch <- result
 			}
 		}
 	}

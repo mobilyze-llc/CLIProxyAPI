@@ -34,9 +34,10 @@ type bucket struct {
 type usage struct{ Groups []struct{ Buckets []bucket } }
 
 type quota struct {
-	state     quotaState
-	reset     time.Time
-	remaining float64
+	state         quotaState
+	weeklyReset   time.Time
+	fiveHourReset time.Time
+	remaining     float64
 }
 
 func familyOf(model string, overrides map[string]string) string {
@@ -58,7 +59,11 @@ func classify(u usage, family string, now time.Time) quota {
 		return quota{}
 	}
 	q := quota{state: QuotaAvailable, remaining: 1}
-	seen := map[string]quota{}
+	type reading struct {
+		remaining float64
+		reset     time.Time
+	}
+	seen := map[string]reading{}
 	for _, group := range u.Groups {
 		for _, b := range group.Buckets {
 			if b.Disabled != nil && *b.Disabled {
@@ -86,14 +91,18 @@ func classify(u usage, family string, now time.Time) quota {
 				}
 				reset = parsed.UTC()
 			}
-			item := quota{remaining: f, reset: reset}
+			item := reading{remaining: f, reset: reset}
 			if prev, ok := seen[id]; ok && prev != item {
 				return quota{}
 			}
 			seen[id] = item
 			q.remaining = min(q.remaining, f)
-			if reset.After(now) && (q.reset.IsZero() || reset.Before(q.reset)) {
-				q.reset = reset
+			if reset.After(now) {
+				if id == family+"-weekly" {
+					q.weeklyReset = reset
+				} else {
+					q.fiveHourReset = reset
+				}
 			}
 			if f == 0 && q.state != QuotaExhausted {
 				q.state = QuotaExhaustedElapsed
@@ -116,11 +125,11 @@ func (q quota) betterThan(other quota) bool {
 	if other.state != QuotaAvailable {
 		return true
 	}
-	if q.reset.IsZero() != other.reset.IsZero() {
-		return !q.reset.IsZero()
+	if !q.weeklyReset.Equal(other.weeklyReset) {
+		return !q.weeklyReset.IsZero() && (other.weeklyReset.IsZero() || q.weeklyReset.Before(other.weeklyReset))
 	}
-	if !q.reset.Equal(other.reset) {
-		return q.reset.Before(other.reset)
+	if !q.fiveHourReset.Equal(other.fiveHourReset) {
+		return !q.fiveHourReset.IsZero() && (other.fiveHourReset.IsZero() || q.fiveHourReset.Before(other.fiveHourReset))
 	}
 	return q.remaining < other.remaining
 }
