@@ -117,6 +117,7 @@ func (s *session) reconcile(ctx context.Context, t thread, e episode) (episode, 
 	}
 	if switched {
 		s.record(s.Name, "switched")
+		s.requestSteering()
 	}
 	if e.State == "resolved" {
 		return episode{}, latest.ID == t.LatestRunID && latest.ManualContinuationOfRunID == "" && latest.ID != e.RootRunID
@@ -281,5 +282,6 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 	e.Intents[r.ID] = i
 	if s.journal.save(s.ctx, e) {
 		s.record(s.Name, "switched")
+		s.requestSteering()
 	}
 }

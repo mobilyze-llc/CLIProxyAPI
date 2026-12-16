@@ -93,12 +93,14 @@ type job struct {
 type session struct {
 	*watcher
 	*rpc
-	ctx        context.Context
-	generation uint64
-	workers    sync.WaitGroup
-	jobs       map[string]*job
-	recovery   []string
-	snapshot   bool
+	ctx             context.Context
+	generation      uint64
+	workers         sync.WaitGroup
+	jobs            map[string]*job
+	recovery        []string
+	snapshot        bool
+	steering        chan struct{}
+	steeringStarted bool
 }
 
 func (w *watcher) watch(ctx context.Context) {
@@ -109,7 +111,7 @@ func (w *watcher) watch(ctx context.Context) {
 			w.generation++
 			connCtx, cancel := context.WithCancel(ctx)
 			client.cancel = cancel
-			s := session{watcher: w, rpc: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}}
+			s := session{watcher: w, rpc: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1)}
 			stop := context.AfterFunc(connCtx, client.close)
 			err = s.subscribe()
 			cancel()
@@ -273,7 +275,16 @@ func (s *session) synchronized() {
 		}
 	}
 	s.recovery = nil
-	s.workers.Go(func() { s.providers(s.ctx) })
+	if !s.steeringStarted {
+		s.steeringStarted = true
+		s.workers.Go(s.steer)
+		s.workers.Go(func() {
+			for s.wait(s.ctx, poolInterval) {
+				s.requestSteering()
+			}
+		})
+	}
+	s.requestSteering()
 }
 
 func (s *session) schedule(id string) {

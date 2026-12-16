@@ -1,6 +1,8 @@
 # T3 Antigravity failover
 
-Run one controller for the configured T3 hosts. It watches active threads and continues a new usage-limit failure only when agy-pool confirms exhaustion for the failed model family. It skips existing failures on the first snapshot unless the journal tracks a continuation. It leaves T3 settings alone.
+Run one controller for the configured T3 hosts. It watches active threads and continues a new usage-limit failure only when agy-pool confirms exhaustion for the failed model family. It skips existing failures on the first snapshot unless the journal tracks a continuation.
+
+On sync, every 30 seconds and after a switch, the controller ranks available Gemini accounts by weekly reset, then five-hour reset, then lowest remaining quota. It points pool defaults and favorites to the first account and the fallback to the second, or the first if only one is available. It preserves models, options and providers outside the configured pool. Existing threads stay on their current account until a five-hour or weekly limit stops a run.
 
 ## Install
 
@@ -13,10 +15,10 @@ CGO_ENABLED=0 go build -o $HOME/services/t3-agy-failover/t3-agy-failover ./cmd/t
 cp cmd/t3-agy-failover/t3-agy-failover.service $HOME/.config/systemd/user/
 ```
 
-On each T3 host, issue a scoped session.
+On each T3 host, issue a scoped session. If T3 denies a `settings:write` request, the controller records `steering_denied` and continues watching for failover without retrying settings writes on that connection.
 
 ```sh
-t3 auth session issue --scope orchestration:read --scope orchestration:operate
+t3 auth session issue --scope orchestration:read --scope orchestration:operate --scope settings:write
 ```
 
 Copy only the bearer token into the corresponding token file on the controller over a private channel. Use a trusted network or HTTPS. Create `$HOME/.config/t3-agy-failover/config.json` using your provider instance IDs and agy-pool email addresses.
