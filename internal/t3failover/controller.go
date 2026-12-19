@@ -234,6 +234,9 @@ func (s *session) item(raw json.RawMessage) error {
 	case "snapshot-required":
 		return errSnapshot
 	case "snapshot":
+		if isEnrichmentSnapshot(raw) {
+			return nil
+		}
 		rows := map[string]row{}
 		for _, data := range e.Snapshot.Threads {
 			var t thread
@@ -323,6 +326,11 @@ func (s *session) item(raw json.RawMessage) error {
 	}
 	s.sequence = max(s.sequence, e.Sequence)
 	return nil
+}
+
+func isEnrichmentSnapshot(raw json.RawMessage) bool {
+	roots := ojson.GetBytes(raw, "resolvedRepositoryIdentityRoots")
+	return roots.Exists() && roots.Type != ojson.Null
 }
 
 func changed(prev, next thread, now time.Time) bool {
