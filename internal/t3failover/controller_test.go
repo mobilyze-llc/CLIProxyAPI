@@ -1639,8 +1639,10 @@ func TestIdleThreadSteering(t *testing.T) {
 				f := newFixture(t)
 				f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
 				var injected atomic.Bool
+				synced := make(chan struct{})
 				f.usageBody = func(account string) string {
 					if account == "a" && injected.CompareAndSwap(false, true) {
+						<-synced
 						f.chunk(tc.event)
 					}
 					return ""
@@ -1649,6 +1651,7 @@ func TestIdleThreadSteering(t *testing.T) {
 				tCanary := `{"id":"t-zzz","latestRunId":"r2","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
 				f.start()
 				f.snapshot(historical, tMut, tCanary)
+				close(synced)
 				receive(t, f.reads)
 				got := receive(t, f.modelSets)
 				if got.ThreadID != "t-zzz" || len(f.modelSets) != 0 {
@@ -1710,19 +1713,19 @@ func TestIdleThreadSteering(t *testing.T) {
 			f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
 			f.start()
 			streamID := receive(t, f.taskStreams)
-			f.snapshot(historical)
-			receive(t, f.reads)
 			tIdle := `{"id":"t-idle","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
-			f.threadUpdated(2, tIdle)
+			tIdle2 := `{"id":"t-idle-2","latestRunId":"r2","providerInstanceId":"c","status":"completed","modelSelection":{"instanceId":"c","model":"gemini-x"}}`
 			task1 := `{"id":"task-1","title":"One","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
 			f.taskChunk(streamID, task1)
+			f.snapshot(historical, tIdle, tIdle2)
 			receive(t, f.reads)
 			if cmd := receive(t, f.modelSets); cmd.ThreadID != "t-idle" || cmd.ModelSelection.InstanceID != "b" {
 				t.Fatalf("idle thread steering blocked after task upsert denial: %+v", cmd)
 			}
 			f.chunk(`{"kind":"thread.patched","threadId":"t-idle","location":"active","sequence":3,"patch":{"providerInstanceId":"b","modelSelection":{"instanceId":"b","model":"gemini-x"}}}`)
-			tIdle2 := `{"id":"t-idle-2","latestRunId":"r2","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
-			f.threadUpdated(4, tIdle2)
+			f.mu.Lock()
+			f.amounts["c"] = 0
+			f.mu.Unlock()
 			close(f.tick)
 			receive(t, f.delays)
 			receive(t, f.reads)
@@ -1819,10 +1822,17 @@ func TestIdleThreadSteering(t *testing.T) {
 		f.mu.Lock()
 		f.modelSetFail = 1
 		f.mu.Unlock()
-		close(f.tick)
-		f.tick = receive(t, f.delays).resume
-		receive(t, f.reads)
-		receive(t, f.modelSets)
+		deadline := time.After(5 * time.Second)
+		for len(f.modelSets) == 0 {
+			select {
+			case <-deadline:
+				t.Fatal("restored thread was never steered")
+			default:
+			}
+			close(f.tick)
+			f.tick = receive(t, f.delays).resume
+			receive(t, f.reads)
+		}
 		waitLogCount(3)
 
 		out := logs.String()
