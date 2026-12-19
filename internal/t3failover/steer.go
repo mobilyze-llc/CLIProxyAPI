@@ -123,7 +123,7 @@ func (s *session) steer() {
 			threadDenied = s.threadSteerDenied
 			s.mu.Unlock()
 			if !threadDenied && s.journal.healthy() {
-				s.steerThreads(rank)
+				s.steerThreads(rank, len(rawTasks) > 0)
 			}
 		}
 	}
@@ -375,7 +375,7 @@ func (s *session) steerTasks(rank steeringRank, rawTasks []json.RawMessage) {
 	}
 }
 
-func (s *session) steerThreads(rank steeringRank) {
+func (s *session) steerThreads(rank steeringRank, allowFreshBound bool) {
 	s.mu.Lock()
 	var ids []string
 	for id, r := range s.rows {
@@ -393,7 +393,7 @@ func (s *session) steerThreads(rank steeringRank) {
 		}
 		r, ok := s.rows[id]
 		busy := s.jobs[id] != nil || s.pending[id] || s.journal.lookup(s.Name, id).State == "active"
-		freshBound := s.canSteerBoundThreadLocked(id, rank.configured)
+		freshBound := allowFreshBound && s.canSteerBoundThreadLocked(id, rank.configured)
 		s.mu.Unlock()
 		if !ok || busy || !r.steerable(rank.configured, "") {
 			continue
