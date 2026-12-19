@@ -198,9 +198,17 @@ func (p *pool) ready(ctx context.Context) map[string]bool {
 	return nil
 }
 
-func (p *pool) check(ctx context.Context, email, family string, now func() time.Time) quota {
+func (p *pool) usage(ctx context.Context, email string) (usage, bool) {
 	var u usage
 	if p.get(ctx, "/usage?includeDisabled=1", email, &u) != nil {
+		return usage{}, false
+	}
+	return u, true
+}
+
+func (p *pool) check(ctx context.Context, email, family string, now func() time.Time) quota {
+	u, ok := p.usage(ctx, email)
+	if !ok {
 		return quota{}
 	}
 	return classify(u, family, now())
