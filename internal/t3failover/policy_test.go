@@ -113,6 +113,27 @@ func TestEligibility(t *testing.T) {
 		{"tasks", false, func(s *thread, p *projection) { s.PendingBackgroundTasks = []json.RawMessage{raw} }},
 		{"running child", false, func(s *thread, p *projection) { s.RunningSubagentCount = 1 }},
 		{"snoozed", false, func(s *thread, p *projection) { s.SnoozedUntil = &later }},
+		{"auto-snoozed", true, func(s *thread, p *projection) {
+			s.SnoozedUntil = &later
+			s.LimitRecovery = &limitRecovery{RunID: "r", ResetAt: &later, Snooze: true}
+		}},
+		{"auto-snooze run mismatch", false, func(s *thread, p *projection) {
+			s.SnoozedUntil = &later
+			s.LimitRecovery = &limitRecovery{RunID: "other", ResetAt: &later, Snooze: true}
+		}},
+		{"auto-snooze reset mismatch", false, func(s *thread, p *projection) {
+			otherReset := later.Add(time.Minute)
+			s.SnoozedUntil = &later
+			s.LimitRecovery = &limitRecovery{RunID: "r", ResetAt: &otherReset, Snooze: true}
+		}},
+		{"auto-snooze disabled", false, func(s *thread, p *projection) {
+			s.SnoozedUntil = &later
+			s.LimitRecovery = &limitRecovery{RunID: "r", ResetAt: &later, Snooze: false}
+		}},
+		{"auto-snooze nil reset", false, func(s *thread, p *projection) {
+			s.SnoozedUntil = &later
+			s.LimitRecovery = &limitRecovery{RunID: "r", Snooze: true}
+		}},
 		{"settled", false, func(s *thread, p *projection) { s.SettledOverride = "settled" }},
 		{"held queue", false, func(s *thread, p *projection) { p.Runs = append(p.Runs, run{ID: "q", Status: "queued"}) }},
 		{"pending runtime", false, func(s *thread, p *projection) {

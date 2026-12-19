@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -101,6 +102,13 @@ type session struct {
 	snapshot        bool
 	steering        chan struct{}
 	steeringStarted bool
+	shellSynced     bool
+	tasks           []json.RawMessage
+	tasksSeen       bool
+	tasksResub      bool
+	settingsDenied  bool
+	tasksDenied     bool
+	steerSeq        atomic.Uint64
 }
 
 func (w *watcher) watch(ctx context.Context) {
@@ -158,7 +166,46 @@ func (s *session) subscribe() error {
 	if err := s.write(s.ctx, request{"Request", "0", "orchestration.subscribeShell", payload, []string{}}); err != nil {
 		return err
 	}
-	return s.read(s.ctx, func() { s.change(s.Name, func(h *hostHealth) { h.LastFrameAt = s.now() }) }, s.item)
+	if err := s.startTaskStream(s.ctx); err != nil {
+		return err
+	}
+	return s.read(s.ctx, func() { s.change(s.Name, func(h *hostHealth) { h.LastFrameAt = s.now() }) }, s.item, s.taskItem, s.taskExit)
+}
+
+func (s *session) taskItem(raw json.RawMessage) {
+	var snap struct {
+		Tasks []json.RawMessage
+	}
+	if !ojson.GetBytes(raw, "tasks").IsArray() || json.Unmarshal(raw, &snap) != nil {
+		logrus.WithFields(logrus.Fields{"host": s.Name}).Warn("invalid scheduled tasks snapshot")
+		return
+	}
+	s.mu.Lock()
+	s.tasks = snap.Tasks
+	first := !s.tasksSeen
+	s.tasksSeen = true
+	synced := s.shellSynced
+	denied := s.tasksDenied
+	s.mu.Unlock()
+	if first && synced && !denied {
+		s.requestSteering()
+	}
+}
+
+func (s *session) taskExit(authDenied bool) {
+	s.mu.Lock()
+	s.tasks = nil
+	s.tasksSeen = false
+	if authDenied {
+		s.tasksDenied = true
+		s.tasksResub = false
+		s.mu.Unlock()
+		logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "scheduled_tasks_denied"}).Warn("scheduled task steering disabled")
+		return
+	}
+	s.tasksResub = true
+	s.mu.Unlock()
+	logrus.WithFields(logrus.Fields{"host": s.Name}).Warn("scheduled task stream exited")
 }
 
 type shellEvent struct {
@@ -268,6 +315,7 @@ func changed(prev, next thread, now time.Time) bool {
 }
 
 func (s *session) synchronized() {
+	s.shellSynced = true
 	s.change(s.Name, func(h *hostHealth) { h.State = "watching"; h.Reason = "" })
 	for _, id := range s.recovery {
 		if s.jobs[id] == nil {

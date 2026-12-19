@@ -46,10 +46,18 @@ type selection struct {
 	Options    json.RawMessage `json:"options,omitempty"`
 }
 
+type limitRecovery struct {
+	RunID   string
+	ResetAt *time.Time
+	Snooze  bool
+}
+
 type thread struct {
 	ID, LatestRunID, ProviderInstanceID, Status, LastErrorClass, SettledOverride string
 	ActiveRunID, ArchivedAt                                                      *string
 	SnoozedUntil                                                                 *time.Time
+	LimitRecovery                                                                *limitRecovery
+	HandoffBlocked                                                               bool
 	PendingRuntimeRequest, DelegatedFrom                                         *json.RawMessage
 	PendingGuestMessageCount, RunningSubagentCount                               int
 	PendingBackgroundTasks                                                       []json.RawMessage
@@ -60,10 +68,33 @@ func (t thread) retired() bool {
 	return t.ArchivedAt != nil || t.SettledOverride == "settled" || t.Lineage.RelationshipToParent == "subagent" || t.DelegatedFrom != nil
 }
 
+func (t thread) autoSnoozed() bool {
+	return t.LatestRunID != "" && t.SnoozedUntil != nil && t.LimitRecovery != nil && t.LimitRecovery.Snooze &&
+		t.LimitRecovery.RunID == t.LatestRunID && t.LimitRecovery.ResetAt != nil &&
+		t.SnoozedUntil.Equal(*t.LimitRecovery.ResetAt)
+}
+
 func (t thread) eligible(now time.Time) bool {
 	return t.ID != "" && t.Status == "failed" && t.LastErrorClass == "usage_limit" && t.LatestRunID != "" &&
-		t.ActiveRunID == nil && !t.retired() && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now)) &&
+		t.ActiveRunID == nil && !t.retired() && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now) || t.autoSnoozed()) &&
 		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && len(t.PendingBackgroundTasks) == 0 && t.RunningSubagentCount == 0
+}
+
+func (t thread) steerable(configured map[string]bool, primary string) bool {
+	if !configured[t.ProviderInstanceID] || t.ProviderInstanceID == primary || t.retired() {
+		return false
+	}
+	if t.ActiveRunID != nil || t.HandoffBlocked {
+		return false
+	}
+	switch t.Status {
+	case "running", "queued", "preparing", "starting", "waiting":
+		return false
+	}
+	if t.PendingRuntimeRequest != nil || t.PendingGuestMessageCount != 0 || len(t.PendingBackgroundTasks) != 0 || t.RunningSubagentCount != 0 {
+		return false
+	}
+	return !(t.Status == "failed" && t.LastErrorClass == "usage_limit") && t.LimitRecovery == nil
 }
 
 type run struct {
