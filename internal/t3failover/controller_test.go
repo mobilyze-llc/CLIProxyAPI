@@ -810,6 +810,87 @@ func TestReconnect(t *testing.T) {
 	f.until(200, "watching")
 }
 
+func TestEnrichmentSnapshotsPreserveThreads(t *testing.T) {
+	f := newFixture(t)
+	initialSnapshotsApplied := make(chan struct{})
+	f.usageBody = func(account string) string {
+		if account == "b" {
+			select {
+			case <-initialSnapshotsApplied:
+			case <-t.Context().Done():
+			}
+		}
+		return ""
+	}
+	f.start()
+	if got := receive(t, f.acks); got != "{}" {
+		t.Fatalf("expected new subscription, got %s", got)
+	}
+	f.chunk(`{"kind":"snapshot","snapshot":{"snapshotSequence":1,"threads":[{"id":"idle","status":"idle","providerInstanceId":"a","modelSelection":{"instanceId":"a","model":"gemini-x"}}]}}`)
+	f.chunk(`{"kind":"snapshot","resolvedRepositoryIdentityRoots":["/workspace/a"],"snapshot":{"snapshotSequence":99,"threads":[],"archivedThreads":[]}}`)
+	close(initialSnapshotsApplied)
+	if wait := receive(t, f.delays); wait.duration != poolInterval {
+		t.Fatalf("expected steering interval, got %v", wait.duration)
+	}
+	if cmd := receive(t, f.modelSets); cmd.ThreadID != "idle" || cmd.ModelSelection.InstanceID != "b" {
+		t.Fatalf("expected idle thread to move to account b, got %+v", cmd)
+	}
+	f.chunk(`{"kind":"thread.patched","threadId":"idle","location":"active","sequence":2,"patch":{"title":"after enrichment"}}`)
+
+	f.mu.Lock()
+	errClose := f.ws.Close()
+	f.mu.Unlock()
+	if errClose != nil {
+		t.Fatal(errClose)
+	}
+	wait := receive(t, f.delays)
+	if wait.duration != time.Second {
+		t.Fatalf("expected reconnect backoff, got %v", wait.duration)
+	}
+	close(wait.resume)
+	if got := receive(t, f.acks); got != `{"afterSequence":2,"requestCompletionMarker":true}` {
+		t.Fatalf("expected resume at sequence 2, got %s", got)
+	}
+	f.chunk(`{"kind":"snapshot","resolvedRepositoryIdentityRoots":[],"snapshot":{"snapshotSequence":99,"threads":[],"archivedThreads":[]}}`)
+	f.ctl.health.mu.Lock()
+	state := f.ctl.health.hosts["bee"].State
+	f.ctl.health.mu.Unlock()
+	if state != "disconnected" {
+		t.Fatalf("expected resume to wait for synchronized marker, got %s", state)
+	}
+	f.chunk(`{"kind":"thread.patched","threadId":"idle","location":"active","sequence":3,"patch":{"title":"after resume"}}`)
+	f.chunk(`{"kind":"synchronized","throughSequence":3}`)
+	if wait := receive(t, f.delays); wait.duration != poolInterval {
+		t.Fatalf("expected steering interval after synchronized marker, got %v", wait.duration)
+	}
+}
+
+func TestEnrichmentMarkerAbsentOrNullIsAuthoritative(t *testing.T) {
+	for _, tc := range []struct{ name, snapshot string }{
+		{"absent", `{"kind":"snapshot","snapshot":{"snapshotSequence":2,"threads":[]}}`},
+		{"null", `{"kind":"snapshot","resolvedRepositoryIdentityRoots":null,"snapshot":{"snapshotSequence":2,"threads":[]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := session{
+				watcher: &watcher{
+					Controller: New(Config{StateDir: t.TempDir()}),
+					rows:       map[string]row{"old": {thread: thread{ID: "old"}}},
+					sequence:   1,
+					valid:      true,
+				},
+				steeringStarted: true,
+			}
+			if err := s.item(json.RawMessage(tc.snapshot)); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.rows) != 0 || s.sequence != 2 || !s.valid || !s.snapshot || !s.shellSynced {
+				t.Fatalf("expected authoritative replacement, got %d rows, sequence %d, valid=%t, snapshot=%t, synchronized=%t",
+					len(s.rows), s.sequence, s.valid, s.snapshot, s.shellSynced)
+			}
+		})
+	}
+}
+
 func TestBlockedRPC(t *testing.T) {
 	f := newFixture(t)
 	f.start()
