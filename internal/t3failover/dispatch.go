@@ -272,7 +272,7 @@ func (s *session) dispatch(ctx context.Context, t thread, r run, slug string, ac
 		Model:          i.ModelSelectionRaw,
 	}
 	cmd.Mode.Type = "start_immediately"
-	if errDispatch := s.callSend(ctx, s.ctx, "orchestration.dispatchCommand", cmd, nil); errDispatch != nil {
+	if errDispatch := s.callSend(ctx, s.ctx, "orchestration.dispatchCommand", cmd, nil, false); errDispatch != nil {
 		if ctx.Err() == nil || s.ctx.Err() != nil {
 			s.record(s.Name, "dispatch_failed")
 		}

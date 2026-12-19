@@ -49,11 +49,12 @@ func AcquireTicket(ctx context.Context, h Host) (string, error) {
 }
 
 type rpc struct {
-	ws     *websocket.Conn
-	cancel context.CancelFunc
-	writer sync.Mutex
-	next   atomic.Uint64
-	calls  sync.Map
+	ws         *websocket.Conn
+	cancel     context.CancelFunc
+	writer     sync.Mutex
+	next       atomic.Uint64
+	taskStream atomic.Uint64
+	calls      sync.Map
 }
 
 func connect(ctx context.Context, h Host) (*rpc, error) {
@@ -128,8 +129,35 @@ func (c *rpc) write(ctx context.Context, msg any) error {
 	return nil
 }
 
+func (c *rpc) startTaskStream(ctx context.Context) error {
+	id := c.next.Add(1)
+	c.taskStream.Store(id)
+	if err := c.write(ctx, request{"Request", strconv.FormatUint(id, 10), "scheduledTasks.subscribe", struct{}{}, []string{}}); err != nil {
+		c.taskStream.CompareAndSwap(id, 0)
+		return err
+	}
+	return nil
+}
+
+func (c *rpc) isTaskStream(id string) bool {
+	current := c.taskStream.Load()
+	return current != 0 && id == strconv.FormatUint(current, 10)
+}
+
+func (c *rpc) clearTaskStream(id string) bool {
+	current := c.taskStream.Load()
+	if current == 0 || id != strconv.FormatUint(current, 10) {
+		return false
+	}
+	return c.taskStream.CompareAndSwap(current, 0)
+}
+
 func (c *rpc) call(ctx context.Context, method string, payload, out any) error {
-	return c.callSend(ctx, ctx, method, payload, out)
+	return c.callSend(ctx, ctx, method, payload, out, false)
+}
+
+func (c *rpc) callSoftAuth(ctx context.Context, method string, payload, out any) error {
+	return c.callSend(ctx, ctx, method, payload, out, true)
 }
 
 type callResult struct {
@@ -138,14 +166,14 @@ type callResult struct {
 }
 
 type callWaiter struct {
-	method string
-	ch     chan callResult
+	allowAuthDenied bool
+	ch              chan callResult
 }
 
-func (c *rpc) callSend(sendCtx, waitCtx context.Context, method string, payload, out any) error {
+func (c *rpc) callSend(sendCtx, waitCtx context.Context, method string, payload, out any, allowAuthDenied bool) error {
 	id := strconv.FormatUint(c.next.Add(1), 10)
 	ch := make(chan callResult, 1)
-	c.calls.Store(id, callWaiter{method, ch})
+	c.calls.Store(id, callWaiter{allowAuthDenied, ch})
 	defer c.calls.Delete(id)
 	if err := c.write(sendCtx, request{"Request", id, method, payload, []string{}}); err != nil {
 		return err
@@ -179,7 +207,7 @@ type frame struct {
 	}
 }
 
-func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMessage) error) error {
+func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMessage) error, onTask func(json.RawMessage), onTaskExit func(bool)) error {
 	for {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
@@ -199,13 +227,19 @@ func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMess
 			}
 		case "Pong":
 		case "Chunk":
-			if f.RequestID != "0" {
-				return errRPC
-			}
-			for _, value := range f.Values {
-				if errItem := onItem(value); errItem != nil {
-					return errItem
+			switch {
+			case f.RequestID == "0":
+				for _, value := range f.Values {
+					if errItem := onItem(value); errItem != nil {
+						return errItem
+					}
 				}
+			case c.isTaskStream(f.RequestID):
+				for _, value := range f.Values {
+					onTask(value)
+				}
+			default:
+				return errRPC
 			}
 			if errAck := c.write(ctx, struct {
 				Tag string `json:"_tag"`
@@ -214,22 +248,33 @@ func (c *rpc) read(ctx context.Context, onFrame func(), onItem func(json.RawMess
 				return errAck
 			}
 		case "Exit":
+			authDenied := false
+			for _, cause := range f.Exit.Cause {
+				if cause.Error.Tag == "EnvironmentAuthorizationError" {
+					authDenied = true
+				}
+			}
+			if f.RequestID == "0" {
+				if authDenied {
+					return ErrAuthBlocked
+				}
+				return errSnapshot
+			}
+			if c.clearTaskStream(f.RequestID) {
+				onTaskExit(authDenied)
+				continue
+			}
 			value, _ := c.calls.LoadAndDelete(f.RequestID)
 			waiter, _ := value.(callWaiter)
 			result := callResult{data: f.Exit.Value}
 			if f.Exit.Tag != "Success" {
 				result.err = errRPC
 			}
-			for _, cause := range f.Exit.Cause {
-				if cause.Error.Tag == "EnvironmentAuthorizationError" {
-					if waiter.method != "server.updateSettings" {
-						return ErrAuthBlocked
-					}
-					result.err = ErrAuthBlocked
+			if authDenied {
+				if !waiter.allowAuthDenied {
+					return ErrAuthBlocked
 				}
-			}
-			if f.RequestID == "0" {
-				return errSnapshot
+				result.err = ErrAuthBlocked
 			}
 			if waiter.ch != nil {
 				waiter.ch <- result

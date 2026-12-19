@@ -1,8 +1,8 @@
 # T3 Antigravity failover
 
-Run one controller for the configured T3 hosts. It watches active threads and continues a new usage-limit failure only when agy-pool confirms exhaustion for the failed model family. It skips existing failures on the first snapshot unless the journal tracks a continuation.
+Run one controller for the configured T3 hosts. It watches active threads and continues a new usage-limit failure only when agy-pool confirms exhaustion for the failed model family, including threads auto-snoozed by T3 limit recovery while respecting manual snoozes. It skips existing failures on the first snapshot unless the journal tracks a continuation.
 
-On sync, every 30 seconds and after a switch, the controller ranks available Gemini accounts by weekly reset, then five-hour reset, then lowest remaining quota. It points pool defaults and favorites to the first account and the fallback to the second, or the first if only one is available. It preserves models, options and providers outside the configured pool. Existing threads stay on their current account until a five-hour or weekly limit stops a run.
+On sync, every 30 seconds and after a switch, the controller ranks available Gemini accounts by weekly reset, then five-hour reset, then lowest remaining quota. It points pool defaults, favorites and enabled pool-configured scheduled tasks to the first account and the fallback to the second, or the first if only one is available. When an idle thread is bound exclusively to enabled pool `fresh_session` scheduled tasks, it updates that thread's provider instance while preserving its model and options. It preserves models, options and providers outside the configured pool. Other existing threads stay on their current account until a five-hour or weekly limit stops a run.
 
 ## Install
 

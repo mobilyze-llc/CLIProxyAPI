@@ -39,6 +39,11 @@ type command struct {
 	ModelSelection                                                                                   selection
 }
 
+type modelSetCommand struct {
+	Type, CommandID, ThreadID string
+	ModelSelection            selection
+}
+
 type delay struct {
 	duration time.Duration
 	resume   chan struct{}
@@ -61,9 +66,15 @@ type fixture struct {
 	sourceReads, checks, reconciles, updates, connections int
 	settings                                              string
 	denied                                                string
+	updateFail                                            int
+	beforeUpsert                                          func(json.RawMessage)
 	reads                                                 chan struct{}
 	patches                                               chan json.RawMessage
 	commands                                              chan command
+	modelSets                                             chan modelSetCommand
+	taskStreams                                           chan string
+	taskAcks                                              chan string
+	taskUpserts                                           chan json.RawMessage
 	acks                                                  chan string
 	delays                                                chan delay
 	tick                                                  chan struct{}
@@ -72,7 +83,9 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	_, p := failure()
 	f := &fixture{t: t, p: p, shell: shellA, readyB: true, amounts: map[string]float64{"a": 0, "b": .25, "c": .5},
-		commands: make(chan command, 8), acks: make(chan string, 16), delays: make(chan delay, 8), settings: "{}", configs: make(chan struct{}, 32), reads: make(chan struct{}, 16), patches: make(chan json.RawMessage, 8)}
+		commands: make(chan command, 8), modelSets: make(chan modelSetCommand, 16), taskStreams: make(chan string, 16),
+		taskAcks: make(chan string, 16), taskUpserts: make(chan json.RawMessage, 16),
+		acks: make(chan string, 16), delays: make(chan delay, 8), settings: "{}", configs: make(chan struct{}, 32), reads: make(chan struct{}, 16), patches: make(chan json.RawMessage, 8)}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.server.Close)
 	host := Host{Name: "bee", BaseURL: f.server.URL, token: secrets, Accounts: []Account{{"a", "a@sentinel.test"}, {"b", "b@sentinel.test"}, {"c", "c@sentinel.test"}}}
@@ -197,7 +210,15 @@ func (f *fixture) handle(raw []byte) {
 		f.t.Error("bad frame")
 		return
 	}
-	if msg.Tag == "Ack" || msg.Tag == "Pong" {
+	if msg.Tag == "Ack" {
+		if msg.RequestID == "0" {
+			f.acks <- msg.Tag
+		} else {
+			f.taskAcks <- msg.RequestID
+		}
+		return
+	}
+	if msg.Tag == "Pong" {
 		f.acks <- msg.Tag
 		return
 	}
@@ -205,12 +226,30 @@ func (f *fixture) handle(raw []byte) {
 		f.t.Error("invalid request frame")
 	}
 	var answer string
+	var nonAuthFail bool
+	var beforeUpsert func(json.RawMessage)
 	f.mu.Lock()
 	switch msg.Method {
 	case "orchestration.subscribeShell":
 		payload := string(msg.Payload)
 		f.mu.Unlock()
 		f.acks <- payload
+		return
+	case "scheduledTasks.subscribe":
+		if string(msg.Payload) != "{}" {
+			f.t.Error("wrong scheduled tasks subscription")
+		}
+		id := msg.ID
+		denied := msg.Method == f.denied
+		f.mu.Unlock()
+		f.taskStreams <- id
+		if denied {
+			reply := ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"EnvironmentAuthorizationError","message":"sentinel-token"}}]}}`)
+			if reply.Set("requestId", id) != nil {
+				f.t.Error("bad request ID")
+			}
+			f.send(reply.String())
+		}
 		return
 	case "server.getConfig":
 		answer = catalog
@@ -242,6 +281,15 @@ func (f *fixture) handle(raw []byte) {
 		}
 		answer = doc.String()
 	case "orchestration.dispatchCommand":
+		if ojson.GetBytes(msg.Payload, "type").Str == "thread.model-selection.set" {
+			var cmd modelSetCommand
+			if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.CommandID == "" || cmd.ThreadID == "" || cmd.ModelSelection.InstanceID == "" || cmd.ModelSelection.Model == "" {
+				f.t.Error("wrong model selection set")
+			}
+			f.modelSets <- cmd
+			answer = `{"sequence":9}`
+			break
+		}
 		var cmd command
 		if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.Type != "message.dispatch" || cmd.CreatedBy != "user" || cmd.CreationSource != "web" || cmd.Text != "Continue where you left off." || cmd.Attachments == nil || cmd.DispatchMode.Type != "start_immediately" || cmd.ThreadID != "thread" || string(cmd.ModelSelection.Options) != `{"z":false,"a":1}` {
 			f.t.Error("wrong continuation")
@@ -262,7 +310,10 @@ func (f *fixture) handle(raw []byte) {
 		if json.Unmarshal(msg.Payload, &req) != nil || len(req.Patch) == 0 {
 			f.t.Error("empty settings update")
 		}
-		if msg.Method != f.denied {
+		if f.updateFail > 0 {
+			f.updateFail--
+			nonAuthFail = true
+		} else if msg.Method != f.denied {
 			doc := ojson.NewDocString(f.settings)
 			for field, value := range req.Patch {
 				if doc.SetRawBytes(field, value) != nil {
@@ -273,18 +324,37 @@ func (f *fixture) handle(raw []byte) {
 		}
 		f.patches <- msg.Payload
 		answer = f.settings
+	case "scheduledTasks.upsert":
+		beforeUpsert = f.beforeUpsert
+		answer = `{}`
 	default:
 		f.t.Error("unexpected RPC")
 	}
+	denied := msg.Method == f.denied
 	f.mu.Unlock()
 	reply := ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Success"}}`)
-	if msg.Method == f.denied {
+	if denied {
 		reply = ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"EnvironmentAuthorizationError","message":"sentinel-token"}}]}}`)
+	} else if nonAuthFail {
+		reply = ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"InternalError","message":"sentinel-text"}}]}}`)
 	} else if reply.SetRaw("exit.value", answer) != nil {
 		f.t.Error("bad reply")
 	}
 	if reply.Set("requestId", msg.ID) != nil {
 		f.t.Error("bad request ID")
+	}
+	if beforeUpsert != nil {
+		go func(payload json.RawMessage, replyStr string, sendUpsert bool) {
+			beforeUpsert(payload)
+			f.send(replyStr)
+			if sendUpsert {
+				f.taskUpserts <- payload
+			}
+		}(msg.Payload, reply.String(), msg.Method == "scheduledTasks.upsert" && !denied)
+		return
+	}
+	if msg.Method == "scheduledTasks.upsert" && !denied {
+		f.taskUpserts <- msg.Payload
 	}
 	f.send(reply.String())
 	switch msg.Method {
@@ -318,6 +388,23 @@ func (f *fixture) chunk(items ...string) {
 	f.send(doc.String())
 	if receive(f.t, f.acks) != "Ack" {
 		f.t.Fatal("missing ack")
+	}
+}
+
+func (f *fixture) taskChunk(streamID string, tasks ...string) {
+	f.t.Helper()
+	doc := ojson.NewDocString(`{"_tag":"Chunk","values":[{"tasks":[]}]}`)
+	if doc.Set("requestId", streamID) != nil {
+		f.t.Fatal("bad task stream ID")
+	}
+	for _, task := range tasks {
+		if doc.SetRaw("values.0.tasks.-1", task) != nil {
+			f.t.Fatal("bad task item")
+		}
+	}
+	f.send(doc.String())
+	if got := receive(f.t, f.taskAcks); got != streamID {
+		f.t.Fatalf("expected ack for %s, got %s", streamID, got)
 	}
 }
 
@@ -883,4 +970,362 @@ func TestSettingsReadDenied(t *testing.T) {
 	f.start()
 	f.snapshot(historical)
 	f.until(503, "blocked_auth")
+}
+
+func TestAutoSnoozeFailover(t *testing.T) {
+	resetAt := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	resetISO := resetAt.Format(time.RFC3339)
+	manualISO := resetAt.Add(time.Hour).Format(time.RFC3339)
+
+	autoShellDoc := ojson.NewDocString(shellA)
+	if autoShellDoc.Set("snoozedUntil", resetISO) != nil ||
+		autoShellDoc.Set("limitRecovery.runId", "r") != nil ||
+		autoShellDoc.Set("limitRecovery.resetAt", resetISO) != nil ||
+		autoShellDoc.Set("limitRecovery.snooze", true) != nil {
+		t.Fatal("auto shell fixture")
+	}
+	autoShell := autoShellDoc.String()
+
+	t.Run("thread.updated", func(t *testing.T) {
+		f := newFixture(t)
+		f.shell = autoShell
+		f.start()
+		f.snapshot(historical)
+		f.threadUpdated(2, autoShell)
+		if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" || cmd.ManualContinuationOfRunID != "r" {
+			t.Fatalf("unexpected failover %+v", cmd)
+		}
+	})
+
+	t.Run("thread.patched", func(t *testing.T) {
+		f := newFixture(t)
+		f.shell = autoShell
+		f.start()
+		f.snapshot(historical, `{"id":"thread","latestRunId":"r","activeRunId":"r","status":"running","providerInstanceId":"a"}`)
+		patchDoc := ojson.NewDocString(`{"kind":"thread.patched","threadId":"thread","location":"active","sequence":2,"patch":{"activeRunId":null,"status":"failed","lastErrorClass":"usage_limit"}}`)
+		if patchDoc.Set("patch.snoozedUntil", resetISO) != nil ||
+			patchDoc.Set("patch.limitRecovery.runId", "r") != nil ||
+			patchDoc.Set("patch.limitRecovery.resetAt", resetISO) != nil ||
+			patchDoc.Set("patch.limitRecovery.snooze", true) != nil {
+			t.Fatal("patch fixture")
+		}
+		f.chunk(patchDoc.String())
+		if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" || cmd.ManualContinuationOfRunID != "r" {
+			t.Fatalf("unexpected patched failover %+v", cmd)
+		}
+	})
+
+	t.Run("manual snooze aborts evaluation", func(t *testing.T) {
+		f := newFixture(t)
+		f.shell = autoShell
+		f.amounts["a"] = .4
+		f.start()
+		f.snapshot(historical)
+		f.threadUpdated(2, autoShell)
+		wait := receive(t, f.delays)
+		if wait.duration != poolInterval {
+			t.Fatal("expected delayed reread")
+		}
+		manualDoc := ojson.NewDocString(autoShell)
+		if manualDoc.Set("snoozedUntil", manualISO) != nil {
+			t.Fatal("manual shell fixture")
+		}
+		f.mu.Lock()
+		f.shell = manualDoc.String()
+		f.amounts["a"] = 0
+		f.mu.Unlock()
+		patchDoc := ojson.NewDocString(`{"kind":"thread.patched","threadId":"thread","location":"active","sequence":3,"patch":{}}`)
+		if patchDoc.Set("patch.snoozedUntil", manualISO) != nil {
+			t.Fatal("manual patch fixture")
+		}
+		f.chunk(patchDoc.String())
+		close(wait.resume)
+		f.threadUpdated(4, manualDoc.String())
+		f.until(200, `"state":"watching"`)
+		if len(f.commands) != 0 {
+			t.Fatal("dispatched after manual snooze")
+		}
+	})
+}
+
+func TestSteeringNonAuthError(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"default"}}`
+	f.updateFail = 1
+	f.start()
+	f.snapshot(historical)
+	receive(t, f.reads)
+	receive(t, f.patches)
+	deadline := time.After(5 * time.Second)
+	for !strings.Contains(logs.String(), `level=warning msg="steering failed"`) {
+		select {
+		case <-deadline:
+			t.Fatalf("missing steering warning log: %s", logs.String())
+		default:
+			runtime.Gosched()
+		}
+	}
+	if strings.Contains(logs.String(), "sentinel-text") || strings.Contains(logs.String(), "steering disabled") {
+		t.Fatalf("unexpected log output: %s", logs.String())
+	}
+	close(f.tick)
+	receive(t, f.delays)
+	receive(t, f.reads)
+	patch := ojson.GetBytes(receive(t, f.patches), "patch")
+	if patch.Get("defaultModelSelection.instanceId").Str != "b" {
+		t.Fatalf("expected retry patch to b, got %s", patch.Raw)
+	}
+	health := f.until(200, `"state":"watching"`)
+	if strings.Contains(health, "steering_denied") {
+		t.Fatalf("unexpected steering_denied in health: %s", health)
+	}
+}
+
+func TestScheduledTaskSteering(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+	f.start()
+
+	streamID := receive(t, f.taskStreams)
+	if streamID != "1" {
+		t.Fatalf("expected reserved task stream ID 1, got %s", streamID)
+	}
+
+	threadFresh := `{"id":"t-fresh","latestRunId":"rf","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-custom","options":{"thinking":"high"}}}`
+	threadBusy := `{"id":"t-busy","latestRunId":"rb","providerInstanceId":"a","status":"completed","handoffBlocked":true,"modelSelection":{"instanceId":"a","model":"gemini-busy","options":{"effort":"low"}}}`
+	threadShared := `{"id":"t-shared","latestRunId":"rs","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-shared"}}`
+
+	f.snapshot(historical, threadFresh, threadBusy, threadShared)
+	receive(t, f.reads)
+
+	taskWebhook := `{
+		"id":"task-webhook",
+		"title":"Webhook Job",
+		"prompt":"sentinel-prompt",
+		"enabled":true,
+		"projectId":"proj-1",
+		"threadId":null,
+		"sendMode":"immediate",
+		"workspaceStrategy":"default",
+		"runtimeMode":"auto",
+		"interactionMode":"default",
+		"gateScript":"echo ok",
+		"createdBy":"user",
+		"creationSource":"web",
+		"schedule":{
+			"type":"webhook",
+			"signature":{"header":"x-sig","encoding":"hex","prefix":"sha256=","secret":"sentinel-secret","secretRef":"sec-ref","hasSecret":true},
+			"maxDeliveryAgeMinutes":10,
+			"dedupe":{"windowMs":60000},
+			"filters":[{"field":"event","equals":"push"}]
+		},
+		"modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"high"}},
+		"createdAt":"2026-01-01T00:00:00Z",
+		"updatedAt":"2026-01-02T00:00:00Z",
+		"nextRunAt":"2026-01-03T00:00:00Z",
+		"lastRunAt":"2026-01-02T00:00:00Z",
+		"lastRunStatus":"ok",
+		"lastRunError":null,
+		"lastRunQueued":false,
+		"lastRunInProgress":false,
+		"runCount":4,
+		"webhook":{"url":"https://sentinel-webhook.invalid/hook"},
+		"blockedByPolicy":false
+	}`
+	taskOnce := `{
+		"id":"task-once",
+		"title":"Once Job",
+		"prompt":"run once",
+		"enabled":true,
+		"projectId":"proj-1",
+		"threadId":"t-fresh",
+		"threadMode":"fresh_session",
+		"workspaceStrategy":"default",
+		"runtimeMode":"auto",
+		"interactionMode":"default",
+		"schedule":{"type":"once","runAt":"2027-01-01T00:00:00Z"},
+		"modelSelection":{"instanceId":"a","model":"gemini-task"},
+		"createdAt":"2026-01-01T00:00:00Z",
+		"updatedAt":"2026-01-02T00:00:00Z"
+	}`
+	taskDisabled := `{"id":"task-disabled","title":"Off","prompt":"p","enabled":false,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+	taskNonPool := `{"id":"task-codex","title":"Codex","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"codex","model":"gpt-x"},"createdAt":"1","updatedAt":"1"}`
+	taskNoopBusy := `{"id":"task-noop","title":"Busy","prompt":"p","enabled":true,"threadId":"t-busy","threadMode":"fresh_session","schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"b","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+	taskLegacy := `{"id":"task-legacy","title":"Legacy","prompt":"sentinel-prompt","enabled":true,"schedule":{"type":"interval","everyMs":30000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+	taskSharedFresh := `{"id":"task-shared-fresh","title":"SF","prompt":"p","enabled":true,"threadId":"t-shared","threadMode":"fresh_session","schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"b","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+	taskSharedContinue := `{"id":"task-shared-continue","title":"SC","prompt":"p","enabled":true,"threadId":"t-shared","schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"b","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+
+	f.taskChunk(streamID, taskWebhook, taskOnce, taskDisabled, taskNonPool, taskNoopBusy, taskLegacy, taskSharedFresh, taskSharedContinue)
+
+	receive(t, f.reads)
+	upsert1 := ojson.ParseBytes(receive(t, f.taskUpserts))
+	upsert2 := ojson.ParseBytes(receive(t, f.taskUpserts))
+	if upsert1.Get("id").Str != "task-webhook" || upsert2.Get("id").Str != "task-once" {
+		t.Fatalf("unexpected upserts: %s / %s", upsert1.Raw, upsert2.Raw)
+	}
+	if !upsert1.Get("requireExisting").Bool() ||
+		upsert1.Get("modelSelection.instanceId").Str != "b" ||
+		upsert1.Get("modelSelection.model").Str != "gemini-x" ||
+		upsert1.Get("modelSelection.options.effort").Str != "high" ||
+		upsert1.Get("schedule.signature.header").Str != "x-sig" ||
+		upsert1.Get("schedule.signature.encoding").Str != "hex" ||
+		upsert1.Get("schedule.signature.prefix").Str != "sha256=" ||
+		upsert1.Get("schedule.signature.secret").Exists() ||
+		upsert1.Get("schedule.signature.secretRef").Exists() ||
+		upsert1.Get("schedule.signature.hasSecret").Exists() ||
+		upsert1.Get("schedule.maxDeliveryAgeMinutes").Int() != 10 ||
+		upsert1.Get("schedule.dedupe.windowMs").Int() != 60000 ||
+		upsert1.Get("schedule.filters.0.equals").Str != "push" ||
+		upsert1.Get("gateScript").Str != "echo ok" ||
+		upsert1.Get("createdBy").Str != "user" ||
+		upsert1.Get("creationSource").Str != "web" ||
+		upsert1.Get("sendMode").Str != "immediate" ||
+		upsert1.Get("threadId").Exists() ||
+		upsert1.Get("unbindThread").Exists() {
+		t.Fatalf("bad webhook upsert: %s", upsert1.Raw)
+	}
+	for _, forbidden := range []string{"createdAt", "updatedAt", "nextRunAt", "lastRunAt", "lastRunStatus", "lastRunError", "lastRunQueued", "lastRunInProgress", "runCount", "webhook", "blockedByPolicy"} {
+		if upsert1.Get(forbidden).Exists() {
+			t.Fatalf("output-only field %s copied into upsert: %s", forbidden, upsert1.Raw)
+		}
+	}
+	if !upsert2.Get("requireExisting").Bool() ||
+		upsert2.Get("modelSelection.instanceId").Str != "b" ||
+		upsert2.Get("schedule.type").Str != "once" ||
+		upsert2.Get("threadId").Str != "t-fresh" ||
+		upsert2.Get("threadMode").Str != "fresh_session" {
+		t.Fatalf("bad once upsert: %s", upsert2.Raw)
+	}
+
+	setFresh := receive(t, f.modelSets)
+	if setFresh.ThreadID != "t-fresh" || setFresh.ModelSelection.InstanceID != "b" ||
+		setFresh.ModelSelection.Model != "gemini-custom" || string(setFresh.ModelSelection.Options) != `{"thinking":"high"}` {
+		t.Fatalf("unexpected bound thread steer: %+v", setFresh)
+	}
+
+	taskWebhookDone := ojson.NewDocString(taskWebhook)
+	taskOnceDone := ojson.NewDocString(taskOnce)
+	if taskWebhookDone.Set("modelSelection.instanceId", "b") != nil || taskOnceDone.Set("modelSelection.instanceId", "b") != nil {
+		t.Fatal("task done fixture")
+	}
+	f.taskChunk(streamID, taskWebhookDone.String(), taskOnceDone.String(), taskDisabled, taskNonPool, taskNoopBusy, taskLegacy, taskSharedFresh, taskSharedContinue)
+
+	f.chunk(
+		`{"kind":"thread.patched","threadId":"t-fresh","location":"active","sequence":2,"patch":{"providerInstanceId":"b","modelSelection":{"instanceId":"b","model":"gemini-custom","options":{"thinking":"high"}}}}`,
+		`{"kind":"thread.patched","threadId":"t-busy","location":"active","sequence":3,"patch":{"handoffBlocked":false}}`,
+	)
+	close(f.tick)
+	receive(t, f.delays)
+	receive(t, f.reads)
+
+	setBusy := receive(t, f.modelSets)
+	if setBusy.ThreadID != "t-busy" || setBusy.ModelSelection.InstanceID != "b" ||
+		setBusy.ModelSelection.Model != "gemini-busy" || string(setBusy.ModelSelection.Options) != `{"effort":"low"}` ||
+		setBusy.CommandID == setFresh.CommandID {
+		t.Fatalf("unexpected second bound thread steer: %+v", setBusy)
+	}
+
+	out := logs.String()
+	if !strings.Contains(out, "taskId=task-legacy") {
+		t.Fatalf("missing legacy interval warning: %s", out)
+	}
+	for _, secret := range []string{"sentinel-prompt", "sentinel-secret", "sentinel-webhook.invalid"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("leaked sensitive task field %s in logs: %s", secret, out)
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updates != 0 || len(f.taskUpserts) != 0 || len(f.modelSets) != 0 {
+		t.Fatalf("unexpected extra writes: updates=%d upserts=%d modelSets=%d", f.updates, len(f.taskUpserts), len(f.modelSets))
+	}
+}
+
+func TestScheduledTaskConcurrentEditAndResubscribe(t *testing.T) {
+	f := newFixture(t)
+	f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+	f.start()
+
+	streamID := receive(t, f.taskStreams)
+	f.snapshot(historical)
+	receive(t, f.reads)
+
+	task1 := `{"id":"t1","title":"One","prompt":"p1","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	task2 := `{"id":"t2","title":"Two","prompt":"p2","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	task3 := `{"id":"t3","title":"Three","prompt":"p3","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	task4 := `{"id":"t4","title":"Four","prompt":"p4","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	task2Edited := `{"id":"t2","title":"Two edited","prompt":"p2","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}`
+
+	var fired atomic.Bool
+	f.mu.Lock()
+	f.beforeUpsert = func(payload json.RawMessage) {
+		if ojson.GetBytes(payload, "id").Str == "t1" && fired.CompareAndSwap(false, true) {
+			f.taskChunk(streamID, task1, task2Edited, task4)
+		}
+	}
+	f.mu.Unlock()
+
+	f.taskChunk(streamID, task1, task2, task3, task4)
+	receive(t, f.reads)
+	got1 := ojson.ParseBytes(receive(t, f.taskUpserts))
+	got2 := ojson.ParseBytes(receive(t, f.taskUpserts))
+	if got1.Get("id").Str != "t1" || got2.Get("id").Str != "t4" {
+		t.Fatalf("expected only t1 and t4 upserts, got %s and %s", got1.Raw, got2.Raw)
+	}
+
+	exitDoc := ojson.NewDocString(`{"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"StreamClosed"}}]}}`)
+	if exitDoc.Set("requestId", streamID) != nil {
+		t.Fatal("exit fixture")
+	}
+	f.send(exitDoc.String())
+
+	f.threadUpdated(2, f.shell)
+	if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" {
+		t.Fatalf("shell failover broken after task stream exit: %+v", cmd)
+	}
+	f.until(200, `"switches":1`, `"state":"watching"`)
+
+	newStreamID := receive(t, f.taskStreams)
+	if newStreamID == "" || newStreamID == "0" || newStreamID == streamID {
+		t.Fatalf("expected fresh task stream ID, got %q (old %q)", newStreamID, streamID)
+	}
+	receive(t, f.reads)
+
+	taskAfter := `{"id":"t-after","title":"After","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	f.taskChunk(newStreamID, taskAfter)
+	receive(t, f.reads)
+	afterUpsert := ojson.ParseBytes(receive(t, f.taskUpserts))
+	if afterUpsert.Get("id").Str != "t-after" || afterUpsert.Get("modelSelection.instanceId").Str != "b" {
+		t.Fatalf("unexpected post-resubscribe upsert: %s", afterUpsert.Raw)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connections != 1 || len(f.taskUpserts) != 0 {
+		t.Fatalf("unexpected reconnect or extra upserts: connections=%d upserts=%d", f.connections, len(f.taskUpserts))
+	}
+}
+
+func TestScheduledTaskStreamAuthDenied(t *testing.T) {
+	f := newFixture(t)
+	f.denied = "scheduledTasks.subscribe"
+	f.start()
+
+	receive(t, f.taskStreams)
+	f.snapshot(historical)
+	receive(t, f.reads)
+
+	f.threadUpdated(2, f.shell)
+	if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" {
+		t.Fatalf("shell failover broken after task stream auth denial: %+v", cmd)
+	}
+	f.until(200, `"switches":1`, `"state":"watching"`)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connections != 1 || len(f.taskStreams) != 0 {
+		t.Fatalf("resubscribed or reconnected after task auth denial: connections=%d streams=%d", f.connections, len(f.taskStreams))
+	}
 }
