@@ -89,6 +89,36 @@ func TestAccounts(t *testing.T) {
 	}
 }
 
+func TestConcreteSelectionModel(t *testing.T) {
+	withDefault := provider{Models: []model{{Slug: "gemini-other"}, {Slug: "gemini-def", IsDefault: true}}}
+	noDefault := provider{Models: []model{{Slug: "gemini-other"}}}
+	aliasDefault := provider{Models: []model{{Slug: "default", IsDefault: true}, {Slug: "antigravity-default", IsDefault: true}, {Slug: "", IsDefault: true}}}
+
+	for _, tc := range []struct {
+		name      string
+		rawModel  string
+		source    provider
+		wantSlug  string
+		wantAlias bool
+		wantOK    bool
+	}{
+		{"concrete slug", "gemini-x", noDefault, "gemini-x", false, true},
+		{"default alias resolved", "default", withDefault, "gemini-def", true, true},
+		{"antigravity-default resolved", "antigravity-default", withDefault, "gemini-def", true, true},
+		{"default unresolved empty catalog", "default", provider{}, "", true, false},
+		{"default unresolved no isDefault", "default", noDefault, "", true, false},
+		{"antigravity-default unresolved alias-only default", "antigravity-default", aliasDefault, "", true, false},
+		{"empty model", "", withDefault, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slug, isAlias, ok := concreteSelectionModel(tc.rawModel, tc.source)
+			if slug != tc.wantSlug || isAlias != tc.wantAlias || ok != tc.wantOK {
+				t.Fatalf("got (%q, %v, %v), want (%q, %v, %v)", slug, isAlias, ok, tc.wantSlug, tc.wantAlias, tc.wantOK)
+			}
+		})
+	}
+}
+
 func failure() (thread, projection) {
 	t := thread{ID: "thread", LatestRunID: "r", ProviderInstanceID: "a", Status: "failed", LastErrorClass: "usage_limit"}
 	r := run{ID: "r", ProviderInstanceID: "a", Status: "failed", RootNodeID: "root", ModelSelection: selection{"a", "gemini-x", json.RawMessage(`{"z":false,"a":1}`)}}
@@ -169,6 +199,63 @@ func TestEligibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPullRequestWatchBackgroundTasks(t *testing.T) {
+	now := time.Unix(100, 0)
+	configured := map[string]bool{"a": true, "b": true}
+	prWatch := json.RawMessage(`{"taskId":"pull-request-watch:42","kind":"monitor"}`)
+	prWatchAwaited := json.RawMessage(`{"taskId":"pull-request-watch:owner/repo#99","kind":"monitor","awaited":true}`)
+	cmdTask := json.RawMessage(`{"taskId":"cmd-1","kind":"command"}`)
+	subagentTask := json.RawMessage(`{"taskId":"sub-1","kind":"subagent"}`)
+	bgTask := json.RawMessage(`{"taskId":"bg-1","kind":"background_task"}`)
+	otherMonitor := json.RawMessage(`{"taskId":"ci-watch:42","kind":"monitor"}`)
+
+	for _, tc := range []struct {
+		name  string
+		tasks []json.RawMessage
+		allow bool
+	}{
+		{"pr watch only", []json.RawMessage{prWatch}, true},
+		{"pr watch awaited", []json.RawMessage{prWatchAwaited}, true},
+		{"multiple pr watches", []json.RawMessage{prWatch, prWatchAwaited}, true},
+		{"pr watch plus command", []json.RawMessage{prWatch, cmdTask}, false},
+		{"pr watch plus subagent", []json.RawMessage{prWatch, subagentTask}, false},
+		{"pr watch plus background_task", []json.RawMessage{prWatch, bgTask}, false},
+		{"pr watch plus non-pr monitor", []json.RawMessage{prWatch, otherMonitor}, false},
+		{"null entry", []json.RawMessage{json.RawMessage(`null`)}, false},
+		{"array entry", []json.RawMessage{json.RawMessage(`[]`)}, false},
+		{"empty object", []json.RawMessage{json.RawMessage(`{}`)}, false},
+		{"missing taskId", []json.RawMessage{json.RawMessage(`{"kind":"monitor"}`)}, false},
+		{"empty pr watch suffix", []json.RawMessage{json.RawMessage(`{"taskId":"pull-request-watch:","kind":"monitor"}`)}, false},
+		{"wrong kind", []json.RawMessage{json.RawMessage(`{"taskId":"pull-request-watch:42","kind":"command"}`)}, false},
+		{"non-string taskId", []json.RawMessage{json.RawMessage(`{"taskId":123,"kind":"monitor"}`)}, false},
+		{"non-string kind", []json.RawMessage{json.RawMessage(`{"taskId":"pull-request-watch:42","kind":true}`)}, false},
+		{"invalid json bytes", []json.RawMessage{json.RawMessage(`{"taskId":"pull-request-watch:42","kind":"monitor"`)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shell, p := failure()
+			shell.PendingBackgroundTasks = tc.tasks
+			_, okEligible := eligibleRun(shell, []thread{{ID: "other"}, shell}, p, now)
+			if okEligible != tc.allow {
+				t.Fatalf("eligibleRun got %v, want %v", okEligible, tc.allow)
+			}
+			idle := thread{ID: "idle", ProviderInstanceID: "a", Status: "completed", PendingBackgroundTasks: tc.tasks}
+			if got := idle.steerable(configured, "b"); got != tc.allow {
+				t.Fatalf("steerable got %v, want %v", got, tc.allow)
+			}
+		})
+	}
+
+	t.Run("stale family row blocks eligibleRun", func(t *testing.T) {
+		shell, p := failure()
+		shell.PendingBackgroundTasks = []json.RawMessage{prWatch}
+		staleFamily := shell
+		staleFamily.PendingBackgroundTasks = []json.RawMessage{prWatch, cmdTask}
+		if _, ok := eligibleRun(shell, []thread{{ID: "other"}, staleFamily}, p, now); ok {
+			t.Fatal("allowed eligibleRun when family row still carried a provider background task")
+		}
+	})
 }
 
 func TestIntent(t *testing.T) {

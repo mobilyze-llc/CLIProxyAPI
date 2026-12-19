@@ -3,10 +3,12 @@
 package t3failover
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -17,6 +19,9 @@ type steeringRank struct {
 	primary    string
 	secondary  string
 	configured map[string]bool
+	accounts   map[string]candidate
+	ready      map[string]bool
+	usages     map[string]usage
 }
 
 type scheduledTask struct {
@@ -69,8 +74,9 @@ func (s *session) steer() {
 			if resub {
 				s.tasksResub = false
 			}
+			threadDenied := s.threadSteerDenied
 			s.mu.Unlock()
-			if s.settingsDenied && tasksDenied {
+			if s.settingsDenied && tasksDenied && threadDenied {
 				return
 			}
 			if resub {
@@ -86,14 +92,17 @@ func (s *session) steer() {
 					logrus.WithFields(logrus.Fields{"host": s.Name, "error": err.Error()}).Warn("scheduled task resubscribe failed")
 				}
 			}
-			if s.settingsDenied && (tasksDenied || len(rawTasks) == 0) {
+			canSettings := !s.settingsDenied
+			canTasks := !tasksDenied && len(rawTasks) > 0
+			canThreads := !threadDenied && s.journal.healthy()
+			if !canSettings && !canTasks && !canThreads {
 				continue
 			}
 			rank, ok := s.rankPool()
 			if !ok {
 				continue
 			}
-			if !s.settingsDenied {
+			if canSettings && rank.primary != "" {
 				if err := s.updateSettings(rank); err != nil {
 					if errors.Is(err, ErrAuthBlocked) {
 						logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "settings_write_denied"}).Error("steering disabled")
@@ -107,8 +116,14 @@ func (s *session) steer() {
 			s.mu.Lock()
 			tasksDenied = s.tasksDenied
 			s.mu.Unlock()
-			if !tasksDenied && len(rawTasks) > 0 {
+			if !tasksDenied && len(rawTasks) > 0 && rank.primary != "" {
 				s.steerTasks(rank, rawTasks)
+			}
+			s.mu.Lock()
+			threadDenied = s.threadSteerDenied
+			s.mu.Unlock()
+			if !threadDenied && s.journal.healthy() {
+				s.steerThreads(rank)
 			}
 		}
 	}
@@ -123,12 +138,15 @@ func (s *session) rankPool() (steeringRank, bool) {
 	var primary, secondary string
 	var best, next quota
 	configured := map[string]bool{}
+	usages := map[string]usage{}
 	for _, a := range s.Accounts {
 		configured[a.InstanceID] = true
 		if !ready[a.Email] || !accounts[a.InstanceID].ready() {
 			continue
 		}
-		q := s.pool.check(s.ctx, a.Email, "gemini", s.now)
+		u, _ := s.pool.usage(s.ctx, a.Email)
+		usages[a.InstanceID] = u
+		q := classify(u, "gemini", s.now())
 		if q.betterThan(best) {
 			secondary, next = primary, best
 			primary, best = a.InstanceID, q
@@ -136,13 +154,45 @@ func (s *session) rankPool() (steeringRank, bool) {
 			secondary, next = a.InstanceID, q
 		}
 	}
-	if primary == "" {
-		return steeringRank{}, false
-	}
-	if secondary == "" {
+	if primary != "" && secondary == "" {
 		secondary = primary
 	}
-	return steeringRank{primary: primary, secondary: secondary, configured: configured}, true
+	return steeringRank{
+		primary:    primary,
+		secondary:  secondary,
+		configured: configured,
+		accounts:   accounts,
+		ready:      ready,
+		usages:     usages,
+	}, true
+}
+
+func (r steeringRank) usageFor(s *session, instanceID string) (usage, bool) {
+	if u, ok := r.usages[instanceID]; ok {
+		return u, true
+	}
+	cand, ok := r.accounts[instanceID]
+	if !ok {
+		return usage{}, false
+	}
+	u, _ := s.pool.usage(s.ctx, cand.Email)
+	r.usages[instanceID] = u
+	return u, true
+}
+
+func (r steeringRank) bestTarget(s *session, excludeID, family, slug string, now time.Time) string {
+	var target string
+	var best quota
+	for _, a := range s.Accounts {
+		if a.InstanceID == excludeID || !r.ready[a.Email] || !r.accounts[a.InstanceID].supports(slug) {
+			continue
+		}
+		q := classify(r.usages[a.InstanceID], family, now)
+		if q.betterThan(best) {
+			target, best = a.InstanceID, q
+		}
+	}
+	return target
 }
 
 func (s *session) updateSettings(rank steeringRank) error {
@@ -256,7 +306,10 @@ func buildTaskUpsert(raw json.RawMessage, primary string) ([]byte, error) {
 	return doc.Bytes(), nil
 }
 
-func (s *session) canSteerBoundThreadLocked(threadID string, configured map[string]bool) (row, bool) {
+func (s *session) canSteerBoundThreadLocked(threadID string, configured map[string]bool) bool {
+	if s.tasksDenied || !s.tasksSeen {
+		return false
+	}
 	hasFresh := false
 	for _, raw := range s.tasks {
 		other, ok := parseTask(raw)
@@ -268,22 +321,14 @@ func (s *session) canSteerBoundThreadLocked(threadID string, configured map[stri
 			mode = "continue"
 		}
 		if !other.Enabled || !configured[other.InstanceID] || mode != "fresh_session" {
-			return row{}, false
+			return false
 		}
 		hasFresh = true
 	}
-	if !hasFresh {
-		return row{}, false
-	}
-	r, ok := s.rows[threadID]
-	if !ok {
-		return row{}, false
-	}
-	return r, true
+	return hasFresh
 }
 
 func (s *session) steerTasks(rank steeringRank, rawTasks []json.RawMessage) {
-	steeredThreads := map[string]bool{}
 	for _, raw := range rawTasks {
 		task, ok := parseTask(raw)
 		if !ok || !task.Enabled || !rank.configured[task.InstanceID] {
@@ -295,78 +340,159 @@ func (s *session) steerTasks(rank steeringRank, rawTasks []json.RawMessage) {
 			}
 			continue
 		}
-		if task.InstanceID != rank.primary {
-			s.mu.Lock()
-			latest, exists := s.latestTaskLocked(task.ID)
-			denied := s.tasksDenied
-			s.mu.Unlock()
-			if denied {
-				return
-			}
-			if !exists || latest.CreatedAt != task.CreatedAt || latest.UpdatedAt != task.UpdatedAt ||
-				!latest.Enabled || !rank.configured[latest.InstanceID] || latest.InstanceID == rank.primary {
-				continue
-			}
-			payload, errBuild := buildTaskUpsert(latest.raw, rank.primary)
-			if errBuild != nil {
-				logrus.WithFields(logrus.Fields{"host": s.Name, "taskId": task.ID, "error": errBuild.Error()}).Warn("scheduled task steering failed")
-				continue
-			}
-			if errUpsert := s.callSoftAuth(s.ctx, "scheduledTasks.upsert", json.RawMessage(payload), nil); errUpsert != nil {
-				if errors.Is(errUpsert, ErrAuthBlocked) {
-					s.mu.Lock()
-					s.tasksDenied = true
-					s.mu.Unlock()
-					logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "scheduled_tasks_write_denied"}).Warn("scheduled task steering disabled")
-					return
-				}
-				if s.ctx.Err() != nil {
-					return
-				}
-				logrus.WithFields(logrus.Fields{"host": s.Name, "taskId": task.ID, "error": errUpsert.Error()}).Warn("scheduled task steering failed")
-				continue
-			}
-		}
-		if task.ThreadMode != "fresh_session" || task.ThreadID == "" || steeredThreads[task.ThreadID] {
+		if task.InstanceID == rank.primary {
 			continue
 		}
 		s.mu.Lock()
-		if s.tasksDenied {
-			s.mu.Unlock()
+		latest, exists := s.latestTaskLocked(task.ID)
+		denied := s.tasksDenied
+		s.mu.Unlock()
+		if denied {
 			return
 		}
-		r, canSteer := s.canSteerBoundThreadLocked(task.ThreadID, rank.configured)
-		s.mu.Unlock()
-		if !canSteer || !r.steerable(rank.configured, rank.primary) {
+		if !exists || latest.CreatedAt != task.CreatedAt || latest.UpdatedAt != task.UpdatedAt ||
+			!latest.Enabled || !rank.configured[latest.InstanceID] || latest.InstanceID == rank.primary {
 			continue
 		}
-		ms := ojson.GetBytes(r.raw, "modelSelection")
-		msID := ms.Get("instanceId").Str
-		if !ms.IsObject() || !rank.configured[msID] || msID == rank.primary {
+		payload, errBuild := buildTaskUpsert(latest.raw, rank.primary)
+		if errBuild != nil {
+			logrus.WithFields(logrus.Fields{"host": s.Name, "taskId": task.ID, "error": errBuild.Error()}).Warn("scheduled task steering failed")
 			continue
 		}
-		cmdDoc := ojson.NewDocString("{}")
-		cmdID := fmt.Sprintf("t3-agy-failover-steer:%s:%s:%d:%d", s.Name, task.ThreadID, s.now().UnixNano(), s.steerSeq.Add(1))
-		if cmdDoc.Set("type", "thread.model-selection.set") != nil ||
-			cmdDoc.Set("commandId", cmdID) != nil ||
-			cmdDoc.Set("threadId", task.ThreadID) != nil ||
-			cmdDoc.SetRaw("modelSelection", ms.Raw) != nil ||
-			cmdDoc.Set("modelSelection.instanceId", rank.primary) != nil {
-			continue
-		}
-		steeredThreads[task.ThreadID] = true
-		if errDispatch := s.callSoftAuth(s.ctx, "orchestration.dispatchCommand", json.RawMessage(cmdDoc.Bytes()), nil); errDispatch != nil {
-			if errors.Is(errDispatch, ErrAuthBlocked) {
+		if errUpsert := s.callSoftAuth(s.ctx, "scheduledTasks.upsert", json.RawMessage(payload), nil); errUpsert != nil {
+			if errors.Is(errUpsert, ErrAuthBlocked) {
 				s.mu.Lock()
 				s.tasksDenied = true
 				s.mu.Unlock()
-				logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "thread_steer_denied"}).Warn("scheduled task steering disabled")
+				logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "scheduled_tasks_write_denied"}).Warn("scheduled task steering disabled")
 				return
 			}
 			if s.ctx.Err() != nil {
 				return
 			}
-			logrus.WithFields(logrus.Fields{"host": s.Name, "threadId": task.ThreadID, "error": errDispatch.Error()}).Warn("bound thread steering failed")
+			logrus.WithFields(logrus.Fields{"host": s.Name, "taskId": task.ID, "error": errUpsert.Error()}).Warn("scheduled task steering failed")
+		}
+	}
+}
+
+func (s *session) steerThreads(rank steeringRank) {
+	s.mu.Lock()
+	var ids []string
+	for id, r := range s.rows {
+		if r.steerable(rank.configured, "") && s.jobs[id] == nil && !s.pending[id] && s.journal.lookup(s.Name, id).State != "active" {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(ids)
+	for _, id := range ids {
+		s.mu.Lock()
+		if s.threadSteerDenied || !s.journal.healthy() {
+			s.mu.Unlock()
+			return
+		}
+		r, ok := s.rows[id]
+		busy := s.jobs[id] != nil || s.pending[id] || s.journal.lookup(s.Name, id).State == "active"
+		freshBound := s.canSteerBoundThreadLocked(id, rank.configured)
+		s.mu.Unlock()
+		if !ok || busy || !r.steerable(rank.configured, "") {
+			continue
+		}
+		ms := ojson.GetBytes(r.raw, "modelSelection")
+		if !ms.IsObject() || ms.Get("instanceId").Str != r.ProviderInstanceID || !rank.configured[r.ProviderInstanceID] {
+			continue
+		}
+		source, okSource := rank.accounts[r.ProviderInstanceID]
+		if !okSource {
+			continue
+		}
+		slug, isAlias, okModel := concreteSelectionModel(ms.Get("model").Str, source.provider)
+		if !okModel {
+			continue
+		}
+		family := familyOf(slug, s.config.ModelFamilies)
+		if family == "unknown" {
+			continue
+		}
+		if !freshBound {
+			u, okUsage := rank.usageFor(s, r.ProviderInstanceID)
+			if !okUsage {
+				continue
+			}
+			if classify(u, family, s.now()).state != QuotaExhausted {
+				continue
+			}
+		}
+		excludeID := r.ProviderInstanceID
+		if freshBound {
+			excludeID = ""
+		}
+		target := rank.bestTarget(s, excludeID, family, slug, s.now())
+		if target == "" || target == r.ProviderInstanceID {
+			continue
+		}
+		cmdDoc := ojson.NewDocString("{}")
+		cmdID := fmt.Sprintf("t3-agy-failover-steer:%s:%s:%d:%d", s.Name, id, s.now().UnixNano(), s.steerSeq.Add(1))
+		if cmdDoc.Set("type", "thread.model-selection.set") != nil ||
+			cmdDoc.Set("commandId", cmdID) != nil ||
+			cmdDoc.Set("threadId", id) != nil ||
+			cmdDoc.SetRaw("modelSelection", ms.Raw) != nil ||
+			cmdDoc.Set("modelSelection.instanceId", target) != nil {
+			continue
+		}
+		if isAlias && cmdDoc.Set("modelSelection.model", slug) != nil {
+			continue
+		}
+		s.mu.Lock()
+		if s.threadSteerDenied || !s.journal.healthy() {
+			s.mu.Unlock()
+			return
+		}
+		latest, exists := s.rows[id]
+		valid := exists && s.jobs[id] == nil && !s.pending[id] &&
+			s.journal.lookup(s.Name, id).State != "active" &&
+			latest.LatestRunID == r.LatestRunID &&
+			latest.ProviderInstanceID == r.ProviderInstanceID &&
+			latest.steerable(rank.configured, target) &&
+			ojson.GetBytes(latest.raw, "modelSelection").Raw == ms.Raw &&
+			(!freshBound || s.canSteerBoundThreadLocked(id, rank.configured))
+		if !valid {
+			s.mu.Unlock()
+			continue
+		}
+		sendCtx, cancel := context.WithCancel(s.ctx)
+		s.steerThreadID, s.steerCancel = id, cancel
+		s.mu.Unlock()
+		errDispatch := s.callSend(sendCtx, s.ctx, "orchestration.dispatchCommand", json.RawMessage(cmdDoc.Bytes()), nil, true)
+		s.mu.Lock()
+		s.steerThreadID, s.steerCancel = "", nil
+		cancel()
+		if errDispatch == nil {
+			delete(s.threadSteerWarned, id)
+			s.mu.Unlock()
+			continue
+		}
+		if errors.Is(errDispatch, ErrAuthBlocked) {
+			s.threadSteerDenied = true
+			s.mu.Unlock()
+			logrus.WithFields(logrus.Fields{"host": s.Name, "reason": "thread_steer_denied"}).Warn("thread steering disabled")
+			return
+		}
+		if s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		if errors.Is(errDispatch, context.Canceled) {
+			s.mu.Unlock()
+			continue
+		}
+		warn := !s.threadSteerWarned[id]
+		if warn {
+			s.threadSteerWarned[id] = true
+		}
+		s.mu.Unlock()
+		if warn {
+			logrus.WithFields(logrus.Fields{"host": s.Name, "threadId": id, "error": errDispatch.Error()}).Warn("thread steering failed")
 		}
 	}
 }

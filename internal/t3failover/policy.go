@@ -4,10 +4,14 @@ package t3failover
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
+
+const pullRequestWatchTaskIDPrefix = "pull-request-watch:"
 
 type model struct {
 	Slug      string
@@ -74,10 +78,35 @@ func (t thread) autoSnoozed() bool {
 		t.SnoozedUntil.Equal(*t.LimitRecovery.ResetAt)
 }
 
+func isPullRequestWatchTask(raw json.RawMessage) bool {
+	if !ojson.ValidBytes(raw) {
+		return false
+	}
+	r := ojson.ParseBytes(raw)
+	if !r.IsObject() {
+		return false
+	}
+	taskID := r.Get("taskId")
+	if taskID.Type != ojson.String || !strings.HasPrefix(taskID.Str, pullRequestWatchTaskIDPrefix) || len(taskID.Str) <= len(pullRequestWatchTaskIDPrefix) {
+		return false
+	}
+	kind := r.Get("kind")
+	return kind.Type == ojson.String && kind.Str == "monitor"
+}
+
+func (t thread) hasBlockingBackgroundTasks() bool {
+	for _, raw := range t.PendingBackgroundTasks {
+		if !isPullRequestWatchTask(raw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t thread) eligible(now time.Time) bool {
 	return t.ID != "" && t.Status == "failed" && t.LastErrorClass == "usage_limit" && t.LatestRunID != "" &&
 		t.ActiveRunID == nil && !t.retired() && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now) || t.autoSnoozed()) &&
-		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && len(t.PendingBackgroundTasks) == 0 && t.RunningSubagentCount == 0
+		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && !t.hasBlockingBackgroundTasks() && t.RunningSubagentCount == 0
 }
 
 func (t thread) steerable(configured map[string]bool, primary string) bool {
@@ -91,7 +120,7 @@ func (t thread) steerable(configured map[string]bool, primary string) bool {
 	case "running", "queued", "preparing", "starting", "waiting":
 		return false
 	}
-	if t.PendingRuntimeRequest != nil || t.PendingGuestMessageCount != 0 || len(t.PendingBackgroundTasks) != 0 || t.RunningSubagentCount != 0 {
+	if t.PendingRuntimeRequest != nil || t.PendingGuestMessageCount != 0 || t.hasBlockingBackgroundTasks() || t.RunningSubagentCount != 0 {
 		return false
 	}
 	return !(t.Status == "failed" && t.LastErrorClass == "usage_limit") && t.LimitRecovery == nil
@@ -122,6 +151,21 @@ type projection struct {
 	TurnItems []turnItem
 }
 
+func concreteSelectionModel(rawModel string, source provider) (string, bool, bool) {
+	if rawModel == "" {
+		return "", false, false
+	}
+	if rawModel != "default" && rawModel != "antigravity-default" {
+		return rawModel, false, true
+	}
+	for _, m := range source.Models {
+		if m.IsDefault && m.Slug != "" && m.Slug != "default" && m.Slug != "antigravity-default" {
+			return m.Slug, true, true
+		}
+	}
+	return "", true, false
+}
+
 func concreteModel(r run, p projection, source provider) string {
 	if r.ModelSelection.Model != "antigravity-default" && r.ModelSelection.Model != "default" {
 		return r.ModelSelection.Model
@@ -134,12 +178,8 @@ func concreteModel(r run, p projection, source provider) string {
 			}
 		}
 	}
-	for _, m := range source.Models {
-		if m.IsDefault && m.Slug != "default" && m.Slug != "antigravity-default" {
-			return m.Slug
-		}
-	}
-	return ""
+	slug, _, _ := concreteSelectionModel(r.ModelSelection.Model, source)
+	return slug
 }
 
 func latestExecutedRun(runs []run) run {
