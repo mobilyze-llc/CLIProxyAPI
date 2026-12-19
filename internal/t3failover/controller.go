@@ -94,21 +94,25 @@ type job struct {
 type session struct {
 	*watcher
 	*rpc
-	ctx             context.Context
-	generation      uint64
-	workers         sync.WaitGroup
-	jobs            map[string]*job
-	recovery        []string
-	snapshot        bool
-	steering        chan struct{}
-	steeringStarted bool
-	shellSynced     bool
-	tasks           []json.RawMessage
-	tasksSeen       bool
-	tasksResub      bool
-	settingsDenied  bool
-	tasksDenied     bool
-	steerSeq        atomic.Uint64
+	ctx               context.Context
+	generation        uint64
+	workers           sync.WaitGroup
+	jobs              map[string]*job
+	recovery          []string
+	snapshot          bool
+	steering          chan struct{}
+	steeringStarted   bool
+	shellSynced       bool
+	tasks             []json.RawMessage
+	tasksSeen         bool
+	tasksResub        bool
+	settingsDenied    bool
+	tasksDenied       bool
+	threadSteerDenied bool
+	threadSteerWarned map[string]bool
+	steerThreadID     string
+	steerCancel       context.CancelFunc
+	steerSeq          atomic.Uint64
 }
 
 func (w *watcher) watch(ctx context.Context) {
@@ -119,7 +123,7 @@ func (w *watcher) watch(ctx context.Context) {
 			w.generation++
 			connCtx, cancel := context.WithCancel(ctx)
 			client.cancel = cancel
-			s := session{watcher: w, rpc: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1)}
+			s := session{watcher: w, rpc: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1), threadSteerWarned: map[string]bool{}}
 			stop := context.AfterFunc(connCtx, client.close)
 			err = s.subscribe()
 			cancel()
@@ -240,6 +244,14 @@ func (s *session) item(raw json.RawMessage) error {
 		}
 		old := s.rows
 		s.rows = rows
+		if s.steerCancel != nil {
+			s.steerCancel()
+		}
+		for id := range s.threadSteerWarned {
+			if _, ok := rows[id]; !ok {
+				delete(s.threadSteerWarned, id)
+			}
+		}
 		for id, runID := range s.baseline {
 			if r, ok := rows[id]; ok && r.LatestRunID != runID {
 				delete(s.baseline, id)
@@ -276,9 +288,13 @@ func (s *session) item(raw json.RawMessage) error {
 		if id == "" || !s.valid {
 			return errSnapshot
 		}
+		if s.steerCancel != nil && id == s.steerThreadID {
+			s.steerCancel()
+		}
 		previous, exists := s.rows[id]
 		if e.Kind == "thread.removed" || e.Location != "active" {
 			delete(s.rows, id)
+			delete(s.threadSteerWarned, id)
 			s.schedule(id)
 			break
 		}

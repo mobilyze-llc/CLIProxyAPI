@@ -42,6 +42,7 @@ type command struct {
 type modelSetCommand struct {
 	Type, CommandID, ThreadID string
 	ModelSelection            selection
+	Raw                       json.RawMessage `json:"-"`
 }
 
 type delay struct {
@@ -60,13 +61,15 @@ type fixture struct {
 	mu                                                    sync.Mutex
 	ws                                                    *websocket.Conn
 	shell                                                 string
+	catalog                                               string
 	p                                                     projection
 	readyB                                                bool
 	amounts                                               map[string]float64
+	usageBody                                             func(string) string
 	sourceReads, checks, reconciles, updates, connections int
 	settings                                              string
 	denied                                                string
-	updateFail                                            int
+	updateFail, modelSetFail                              int
 	beforeUpsert                                          func(json.RawMessage)
 	reads                                                 chan struct{}
 	patches                                               chan json.RawMessage
@@ -82,7 +85,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	_, p := failure()
-	f := &fixture{t: t, p: p, shell: shellA, readyB: true, amounts: map[string]float64{"a": 0, "b": .25, "c": .5},
+	f := &fixture{t: t, p: p, shell: shellA, catalog: catalog, readyB: true, amounts: map[string]float64{"a": 0, "b": .25, "c": .5},
 		commands: make(chan command, 8), modelSets: make(chan modelSetCommand, 16), taskStreams: make(chan string, 16),
 		taskAcks: make(chan string, 16), taskUpserts: make(chan json.RawMessage, 16),
 		acks: make(chan string, 16), delays: make(chan delay, 8), settings: "{}", configs: make(chan struct{}, 32), reads: make(chan struct{}, 16), patches: make(chan json.RawMessage, 8)}
@@ -139,13 +142,23 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.mu.Lock()
-		amount, ok := f.amounts[strings.TrimSuffix(email, "@sentinel.test")]
+		account := strings.TrimSuffix(email, "@sentinel.test")
+		amount, ok := f.amounts[account]
+		usageBody := f.usageBody
 		if email == "a@sentinel.test" {
 			f.sourceReads++
 		}
 		f.mu.Unlock()
 		if !ok {
 			f.t.Error("unknown account")
+		}
+		if usageBody != nil {
+			if body := usageBody(account); body != "" {
+				if _, err := io.WriteString(w, body); err != nil {
+					f.t.Error(err)
+				}
+				return
+			}
 		}
 		doc := ojson.NewDocString(`{"groups":[{"buckets":[{"bucketId":"gemini-5h"},{"bucketId":"gemini-weekly","remainingFraction":0.8}]}]}`)
 		if doc.Set("groups.0.buckets.0.remainingFraction", amount) != nil {
@@ -252,7 +265,7 @@ func (f *fixture) handle(raw []byte) {
 		}
 		return
 	case "server.getConfig":
-		answer = catalog
+		answer = f.catalog
 	case "orchestration.getThreadProjection":
 		var query struct {
 			ThreadID string
@@ -285,6 +298,11 @@ func (f *fixture) handle(raw []byte) {
 			var cmd modelSetCommand
 			if json.Unmarshal(msg.Payload, &cmd) != nil || cmd.CommandID == "" || cmd.ThreadID == "" || cmd.ModelSelection.InstanceID == "" || cmd.ModelSelection.Model == "" {
 				f.t.Error("wrong model selection set")
+			}
+			cmd.Raw = msg.Payload
+			if f.modelSetFail > 0 {
+				f.modelSetFail--
+				nonAuthFail = true
 			}
 			f.modelSets <- cmd
 			answer = `{"sequence":9}`
@@ -1085,6 +1103,11 @@ func TestSteeringNonAuthError(t *testing.T) {
 func TestScheduledTaskSteering(t *testing.T) {
 	logs := captureLogs(t)
 	f := newFixture(t)
+	f.amounts["a"] = .8
+	f.catalog = `{"providers":[
+{"instanceId":"a","driver":"antigravity","status":"error","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"a@sentinel.test"},"models":[{"slug":"gemini-x"},{"slug":"gemini-custom"},{"slug":"gemini-busy"},{"slug":"gemini-shared"}]},
+{"instanceId":"b","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated"},"models":[{"slug":"gemini-x"},{"slug":"gemini-custom"},{"slug":"gemini-busy"},{"slug":"gemini-shared"}]},
+{"instanceId":"c","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"c@sentinel.test"},"models":[{"slug":"gemini-x"},{"slug":"gemini-custom"},{"slug":"gemini-busy"},{"slug":"gemini-shared"}]}]}`
 	f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
 	f.start()
 
@@ -1328,4 +1351,495 @@ func TestScheduledTaskStreamAuthDenied(t *testing.T) {
 	if f.connections != 1 || len(f.taskStreams) != 0 {
 		t.Fatalf("resubscribed or reconnected after task auth denial: connections=%d streams=%d", f.connections, len(f.taskStreams))
 	}
+}
+
+func TestPullRequestWatchFailover(t *testing.T) {
+	const prWatch = `{"taskId":"pull-request-watch:42","kind":"monitor","awaited":true}`
+	const cmdTask = `{"taskId":"cmd-1","kind":"command"}`
+
+	t.Run("watch only fails over", func(t *testing.T) {
+		f := newFixture(t)
+		doc := ojson.NewDocString(shellA)
+		if doc.SetRaw("pendingBackgroundTasks", `[`+prWatch+`]`) != nil {
+			t.Fatal("shell fixture")
+		}
+		f.shell = doc.String()
+		f.start()
+		f.fail()
+		if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" || cmd.ManualContinuationOfRunID != "r" {
+			t.Fatalf("unexpected PR-watch failover: %+v", cmd)
+		}
+	})
+
+	t.Run("mixed tasks wait until patched to watch only", func(t *testing.T) {
+		f := newFixture(t)
+		mixedDoc := ojson.NewDocString(shellA)
+		if mixedDoc.SetRaw("pendingBackgroundTasks", `[`+prWatch+`,`+cmdTask+`]`) != nil {
+			t.Fatal("mixed shell fixture")
+		}
+		watchOnlyDoc := ojson.NewDocString(shellA)
+		if watchOnlyDoc.SetRaw("pendingBackgroundTasks", `[`+prWatch+`]`) != nil {
+			t.Fatal("watch-only shell fixture")
+		}
+		f.shell = mixedDoc.String()
+		f.start()
+		f.snapshot(historical)
+		receive(t, f.reads)
+		f.threadUpdated(2, f.shell)
+		f.chunk(`{"kind":"synchronized","throughSequence":2}`)
+		receive(t, f.reads)
+		if len(f.commands) != 0 {
+			t.Fatal("failed over while provider command task was still active")
+		}
+		f.mu.Lock()
+		f.shell = watchOnlyDoc.String()
+		f.mu.Unlock()
+		patchDoc := ojson.NewDocString(`{"kind":"thread.patched","threadId":"thread","location":"active","sequence":3,"patch":{}}`)
+		if patchDoc.SetRaw("patch.pendingBackgroundTasks", `[`+prWatch+`]`) != nil {
+			t.Fatal("patch fixture")
+		}
+		f.chunk(patchDoc.String())
+		if cmd := receive(t, f.commands); cmd.ModelSelection.InstanceID != "b" || cmd.ManualContinuationOfRunID != "r" {
+			t.Fatalf("unexpected transition failover: %+v", cmd)
+		}
+	})
+}
+
+func TestIdleThreadSteering(t *testing.T) {
+	t.Run("eligible idle states move off exhausted account", func(t *testing.T) {
+		f := newFixture(t)
+		f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+		futureISO := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+
+		tCompleted := `{"id":"t-1-completed","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"high"},"extra":7}}`
+		tZeroIdle := `{"id":"t-2-idle","latestRunId":"","providerInstanceId":"a","status":"idle","modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"low"}}}`
+		tNonLimitFailed := `{"id":"t-3-failed","latestRunId":"r3","providerInstanceId":"a","status":"failed","lastErrorClass":"transport","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+		tManualSnoozeDoc := ojson.NewDocString(`{"id":"t-4-snoozed","latestRunId":"r4","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x","options":{"thinking":"medium"}}}`)
+		if tManualSnoozeDoc.Set("snoozedUntil", futureISO) != nil {
+			t.Fatal("snooze fixture")
+		}
+		tPRWatch := `{"id":"t-5-prwatch","latestRunId":"r5","providerInstanceId":"a","status":"completed","pendingBackgroundTasks":[{"taskId":"pull-request-watch:77","kind":"monitor","awaited":true}],"modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"max"}}}`
+
+		f.start()
+		f.snapshot(historical, tCompleted, tZeroIdle, tNonLimitFailed, tManualSnoozeDoc.String(), tPRWatch)
+		receive(t, f.reads)
+
+		got := map[string]modelSetCommand{}
+		for range 5 {
+			cmd := receive(t, f.modelSets)
+			got[cmd.ThreadID] = cmd
+		}
+		if len(got) != 5 {
+			t.Fatalf("expected 5 distinct steered threads, got %d", len(got))
+		}
+		for _, want := range []struct {
+			id, opts string
+		}{
+			{"t-1-completed", `{"effort":"high"}`},
+			{"t-2-idle", `{"effort":"low"}`},
+			{"t-3-failed", ""},
+			{"t-4-snoozed", `{"thinking":"medium"}`},
+			{"t-5-prwatch", `{"effort":"max"}`},
+		} {
+			cmd, ok := got[want.id]
+			if !ok || cmd.ModelSelection.InstanceID != "b" || cmd.ModelSelection.Model != "gemini-x" || string(cmd.ModelSelection.Options) != want.opts {
+				t.Fatalf("unexpected steer for %s: %+v", want.id, cmd)
+			}
+		}
+		if ojson.GetBytes(got["t-1-completed"].Raw, "modelSelection.extra").Int() != 7 {
+			t.Fatalf("dropped extra modelSelection field: %s", got["t-1-completed"].Raw)
+		}
+		if len(f.modelSets) != 0 {
+			t.Fatalf("unexpected extra modelSets: %d", len(f.modelSets))
+		}
+	})
+
+	t.Run("non-exhausted source states untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, body string
+		}{
+			{"available", `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.6},{"bucketId":"gemini-weekly","remainingFraction":0.8}]}]}`},
+			{"unknown", `{"groups":[{"buckets":[{"bucketId":"gemini-5h"}]}]}`},
+			{"exhausted elapsed", `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0,"resetTime":"2020-01-01T00:00:00Z"}]}]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+				f.usageBody = func(account string) string {
+					if account == "a" {
+						return tc.body
+					}
+					return ""
+				}
+				tIdle := `{"id":"t-idle","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+				f.start()
+				f.snapshot(historical, tIdle)
+				receive(t, f.reads)
+				f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+				receive(t, f.reads)
+				if len(f.modelSets) != 0 {
+					t.Fatalf("steered thread on %s source", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("ineligible thread states untouched", func(t *testing.T) {
+		f := newFixture(t)
+		f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+		rows := []string{
+			historical,
+			`{"id":"t-running","latestRunId":"r1","activeRunId":"r1","providerInstanceId":"a","status":"running","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-waiting","latestRunId":"r2","providerInstanceId":"a","status":"waiting","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-blocked","latestRunId":"r3","providerInstanceId":"a","status":"completed","handoffBlocked":true,"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-archived","latestRunId":"r4","providerInstanceId":"a","status":"completed","archivedAt":"2026-01-01T00:00:00Z","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-settled","latestRunId":"r5","providerInstanceId":"a","status":"completed","settledOverride":"settled","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-subagent","latestRunId":"r6","providerInstanceId":"a","status":"completed","lineage":{"relationshipToParent":"subagent"},"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-delegated","latestRunId":"r7","providerInstanceId":"a","status":"completed","delegatedFrom":{"threadId":"parent"},"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-runtime-req","latestRunId":"r8","providerInstanceId":"a","status":"completed","pendingRuntimeRequest":{"id":"req"},"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-guest","latestRunId":"r9","providerInstanceId":"a","status":"completed","pendingGuestMessageCount":1,"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-child","latestRunId":"r10","providerInstanceId":"a","status":"completed","runningSubagentCount":1,"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-real-bg","latestRunId":"r11","providerInstanceId":"a","status":"completed","pendingBackgroundTasks":[{"taskId":"pull-request-watch:1","kind":"monitor"},{"taskId":"cmd-1","kind":"command"}],"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-usage-limit","latestRunId":"r12","providerInstanceId":"a","status":"failed","lastErrorClass":"usage_limit","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-limit-recovery","latestRunId":"r13","providerInstanceId":"a","status":"completed","limitRecovery":{"runId":"r13","snooze":false},"modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+			`{"id":"t-mismatch","latestRunId":"r14","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"b","model":"gemini-x"}}`,
+			`{"id":"t-unsupported","latestRunId":"r15","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-only-a"}}`,
+			`{"id":"t-zzz-canary","latestRunId":"r16","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`,
+		}
+		f.start()
+		f.snapshot(rows...)
+		receive(t, f.reads)
+		cmd := receive(t, f.modelSets)
+		if cmd.ThreadID != "t-zzz-canary" || cmd.ModelSelection.InstanceID != "b" {
+			t.Fatalf("unexpected steer: %+v", cmd)
+		}
+		if len(f.modelSets) != 0 {
+			t.Fatalf("steered ineligible thread: %d extra commands", len(f.modelSets))
+		}
+	})
+
+	t.Run("cross-family isolation", func(t *testing.T) {
+		dualCatalog := `{"providers":[
+{"instanceId":"a","driver":"antigravity","status":"error","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"a@sentinel.test"},"models":[{"slug":"gemini-x"},{"slug":"claude-sonnet"}]},
+{"instanceId":"b","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated"},"models":[{"slug":"gemini-x"},{"slug":"claude-sonnet"}]},
+{"instanceId":"c","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"c@sentinel.test"},"models":[{"slug":"gemini-x"},{"slug":"claude-sonnet"}]}]}`
+
+		t.Run("gemini exhausted leaves 3p untouched", func(t *testing.T) {
+			f := newFixture(t)
+			f.catalog = dualCatalog
+			f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+			f.usageBody = func(account string) string {
+				if account == "a" {
+					return `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0},{"bucketId":"3p-5h","remainingFraction":0.7}]}]}`
+				}
+				return `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.4},{"bucketId":"3p-5h","remainingFraction":0.4}]}]}`
+			}
+			tGemini := `{"id":"t-gemini","latestRunId":"rg","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			t3p := `{"id":"t-3p","latestRunId":"r3","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"claude-sonnet"}}`
+			f.start()
+			f.snapshot(historical, tGemini, t3p)
+			receive(t, f.reads)
+			cmd := receive(t, f.modelSets)
+			if cmd.ThreadID != "t-gemini" || cmd.ModelSelection.InstanceID != "b" || cmd.ModelSelection.Model != "gemini-x" {
+				t.Fatalf("unexpected gemini steer: %+v", cmd)
+			}
+			f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+			receive(t, f.reads)
+			if cmd2 := receive(t, f.modelSets); cmd2.ThreadID != "t-gemini" || len(f.modelSets) != 0 {
+				t.Fatalf("expected only t-gemini on resync, got %+v", cmd2)
+			}
+		})
+
+		t.Run("3p exhausted moves even when all gemini accounts are exhausted", func(t *testing.T) {
+			f := newFixture(t)
+			f.catalog = dualCatalog
+			f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"default"}}`
+			f.usageBody = func(account string) string {
+				switch account {
+				case "a":
+					return `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0},{"bucketId":"3p-5h","remainingFraction":0}]}]}`
+				case "b":
+					return `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0},{"bucketId":"3p-5h","remainingFraction":0.2}]}]}`
+				default:
+					return `{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0},{"bucketId":"3p-5h","remainingFraction":0.8}]}]}`
+				}
+			}
+			tGemini := `{"id":"t-gemini","latestRunId":"rg","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			t3p := `{"id":"t-z-3p","latestRunId":"r3","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"claude-sonnet","options":{"effort":"high"}}}`
+			f.start()
+			f.snapshot(historical, tGemini, t3p)
+			cmd := receive(t, f.modelSets)
+			if cmd.ThreadID != "t-z-3p" || cmd.ModelSelection.InstanceID != "b" || cmd.ModelSelection.Model != "claude-sonnet" || string(cmd.ModelSelection.Options) != `{"effort":"high"}` {
+				t.Fatalf("unexpected 3p steer when gemini exhausted: %+v", cmd)
+			}
+			if len(f.reads) != 0 || len(f.patches) != 0 || len(f.modelSets) != 0 {
+				t.Fatalf("touched settings or gemini thread when all gemini exhausted: reads=%d patches=%d sets=%d", len(f.reads), len(f.patches), len(f.modelSets))
+			}
+		})
+	})
+
+	t.Run("alias resolution", func(t *testing.T) {
+		f := newFixture(t)
+		f.catalog = `{"providers":[
+{"instanceId":"a","driver":"antigravity","status":"error","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"a@sentinel.test"},"models":[{"slug":"gemini-def","isDefault":true},{"slug":"gemini-x"}]},
+{"instanceId":"b","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated"},"models":[{"slug":"gemini-def"},{"slug":"gemini-x"}]},
+{"instanceId":"c","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"c@sentinel.test"},"models":[{"slug":"gemini-x"}]}]}`
+		f.amounts["c"] = 0
+		f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"b","model":"default"}}`
+
+		tNoSourceDefault := `{"id":"t-0-nodef","latestRunId":"r3","providerInstanceId":"c","status":"completed","modelSelection":{"instanceId":"c","model":"default"}}`
+		tDefault := `{"id":"t-1-def","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"default","options":{"effort":"high"}}}`
+		tAgyDefault := `{"id":"t-2-agydef","latestRunId":"r2","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"antigravity-default","options":{"effort":"low"}}}`
+
+		f.start()
+		f.snapshot(historical, tNoSourceDefault, tDefault, tAgyDefault)
+		receive(t, f.reads)
+		cmd1 := receive(t, f.modelSets)
+		cmd2 := receive(t, f.modelSets)
+		if cmd1.ThreadID != "t-1-def" || cmd1.ModelSelection.InstanceID != "b" || cmd1.ModelSelection.Model != "gemini-def" || string(cmd1.ModelSelection.Options) != `{"effort":"high"}` {
+			t.Fatalf("bad default alias steer: %+v", cmd1)
+		}
+		if cmd2.ThreadID != "t-2-agydef" || cmd2.ModelSelection.InstanceID != "b" || cmd2.ModelSelection.Model != "gemini-def" || string(cmd2.ModelSelection.Options) != `{"effort":"low"}` {
+			t.Fatalf("bad antigravity-default alias steer: %+v", cmd2)
+		}
+		if len(f.modelSets) != 0 {
+			t.Fatalf("steered unresolved source default: %d extra", len(f.modelSets))
+		}
+
+		t.Run("target missing resolved default skipped", func(t *testing.T) {
+			f2 := newFixture(t)
+			f2.catalog = `{"providers":[
+{"instanceId":"a","driver":"antigravity","status":"error","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"a@sentinel.test"},"models":[{"slug":"gemini-only-a","isDefault":true},{"slug":"gemini-x"}]},
+{"instanceId":"b","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated"},"models":[{"slug":"gemini-x"}]},
+{"instanceId":"c","driver":"antigravity","status":"ready","enabled":true,"installed":true,"auth":{"status":"authenticated","email":"c@sentinel.test"},"models":[{"slug":"gemini-x"}]}]}`
+			f2.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+			tAlias := `{"id":"t-alias","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"default"}}`
+			tCanary := `{"id":"t-zzz","latestRunId":"r2","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			f2.start()
+			f2.snapshot(historical, tAlias, tCanary)
+			receive(t, f2.reads)
+			got := receive(t, f2.modelSets)
+			if got.ThreadID != "t-zzz" || len(f2.modelSets) != 0 {
+				t.Fatalf("steered alias unsupported by target: %+v", got)
+			}
+		})
+	})
+
+	t.Run("concurrent change during usage lookup skips stale write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, event string
+		}{
+			{"running", `{"kind":"thread.patched","threadId":"t-mut","location":"active","sequence":2,"patch":{"status":"running","activeRunId":"r2"}}`},
+			{"handoffBlocked", `{"kind":"thread.patched","threadId":"t-mut","location":"active","sequence":2,"patch":{"handoffBlocked":true}}`},
+			{"providerChange", `{"kind":"thread.patched","threadId":"t-mut","location":"active","sequence":2,"patch":{"providerInstanceId":"c","modelSelection":{"instanceId":"c","model":"gemini-x"}}}`},
+			{"optionsEdit", `{"kind":"thread.patched","threadId":"t-mut","location":"active","sequence":2,"patch":{"modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"max"}}}}`},
+			{"removed", `{"kind":"thread.removed","threadId":"t-mut","sequence":2}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+				var injected atomic.Bool
+				synced := make(chan struct{})
+				f.usageBody = func(account string) string {
+					if account == "a" && injected.CompareAndSwap(false, true) {
+						<-synced
+						f.chunk(tc.event)
+					}
+					return ""
+				}
+				tMut := `{"id":"t-mut","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x","options":{"effort":"low"}}}`
+				tCanary := `{"id":"t-zzz","latestRunId":"r2","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+				f.start()
+				f.snapshot(historical, tMut, tCanary)
+				close(synced)
+				receive(t, f.reads)
+				got := receive(t, f.modelSets)
+				if got.ThreadID != "t-zzz" || len(f.modelSets) != 0 {
+					t.Fatalf("dispatched stale write after %s: %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("denial isolation and unhealthy journal", func(t *testing.T) {
+		t.Run("dispatchCommand denial preserves scheduled task upserts", func(t *testing.T) {
+			logs := captureLogs(t)
+			f := newFixture(t)
+			f.denied = "orchestration.dispatchCommand"
+			f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+			tIdle := `{"id":"t-idle","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			f.start()
+			streamID := receive(t, f.taskStreams)
+			f.snapshot(historical, tIdle)
+			receive(t, f.reads)
+			if cmd := receive(t, f.modelSets); cmd.ThreadID != "t-idle" {
+				t.Fatalf("expected denied attempt on t-idle, got %+v", cmd)
+			}
+			deadline := time.After(5 * time.Second)
+			for !strings.Contains(logs.String(), `msg="thread steering disabled" host=bee reason=thread_steer_denied`) {
+				select {
+				case <-deadline:
+					t.Fatalf("missing thread steer disabled log: %s", logs.String())
+				default:
+					runtime.Gosched()
+				}
+			}
+			task1 := `{"id":"task-1","title":"One","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+			f.taskChunk(streamID, task1)
+			receive(t, f.reads)
+			up1 := ojson.ParseBytes(receive(t, f.taskUpserts))
+			if up1.Get("id").Str != "task-1" || up1.Get("modelSelection.instanceId").Str != "b" {
+				t.Fatalf("task upsert blocked after thread steer denial: %s", up1.Raw)
+			}
+			task2 := `{"id":"task-2","title":"Two","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"2","updatedAt":"2"}`
+			f.taskChunk(streamID, task2)
+			close(f.tick)
+			receive(t, f.delays)
+			receive(t, f.reads)
+			up2 := ojson.ParseBytes(receive(t, f.taskUpserts))
+			if up2.Get("id").Str != "task-2" {
+				t.Fatalf("expected second task upsert, got %s", up2.Raw)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.connections != 1 || len(f.modelSets) != 0 {
+				t.Fatalf("retried thread steering or reconnected: connections=%d sets=%d", f.connections, len(f.modelSets))
+			}
+		})
+
+		t.Run("task upsert denial preserves idle thread steering", func(t *testing.T) {
+			f := newFixture(t)
+			f.denied = "scheduledTasks.upsert"
+			f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+			f.start()
+			streamID := receive(t, f.taskStreams)
+			tIdle := `{"id":"t-idle","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			tIdle2 := `{"id":"t-idle-2","latestRunId":"r2","providerInstanceId":"c","status":"completed","modelSelection":{"instanceId":"c","model":"gemini-x"}}`
+			task1 := `{"id":"task-1","title":"One","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+			f.taskChunk(streamID, task1)
+			f.snapshot(historical, tIdle, tIdle2)
+			receive(t, f.reads)
+			if cmd := receive(t, f.modelSets); cmd.ThreadID != "t-idle" || cmd.ModelSelection.InstanceID != "b" {
+				t.Fatalf("idle thread steering blocked after task upsert denial: %+v", cmd)
+			}
+			f.chunk(`{"kind":"thread.patched","threadId":"t-idle","location":"active","sequence":3,"patch":{"providerInstanceId":"b","modelSelection":{"instanceId":"b","model":"gemini-x"}}}`)
+			f.mu.Lock()
+			f.amounts["c"] = 0
+			f.mu.Unlock()
+			close(f.tick)
+			receive(t, f.delays)
+			receive(t, f.reads)
+			if cmd := receive(t, f.modelSets); cmd.ThreadID != "t-idle-2" || cmd.ModelSelection.InstanceID != "b" {
+				t.Fatalf("subsequent idle thread steering failed: %+v", cmd)
+			}
+			if len(f.taskUpserts) != 0 {
+				t.Fatalf("unexpected task upsert after denial: %d", len(f.taskUpserts))
+			}
+		})
+
+		t.Run("unhealthy journal suspends thread steering while settings and tasks continue", func(t *testing.T) {
+			f := newFixture(t)
+			j := openJournal(f.cfg.StateDir)
+			if err := os.WriteFile(j.path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.settings = `{"defaultModelSelection":{"instanceId":"a","model":"default"}}`
+			tIdle := `{"id":"t-idle","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+			f.start()
+			streamID := receive(t, f.taskStreams)
+			f.snapshot(historical, tIdle)
+			receive(t, f.reads)
+			patch := ojson.GetBytes(receive(t, f.patches), "patch")
+			if patch.Get("defaultModelSelection.instanceId").Str != "b" {
+				t.Fatalf("settings steering stopped on corrupt journal: %s", patch.Raw)
+			}
+			task1 := `{"id":"task-1","title":"One","prompt":"p","enabled":true,"schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"a","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
+			f.taskChunk(streamID, task1)
+			receive(t, f.reads)
+			up := ojson.ParseBytes(receive(t, f.taskUpserts))
+			if up.Get("id").Str != "task-1" || up.Get("modelSelection.instanceId").Str != "b" {
+				t.Fatalf("task steering stopped on corrupt journal: %s", up.Raw)
+			}
+			f.chunk(`{"kind":"synchronized","throughSequence":1}`)
+			receive(t, f.reads)
+			if len(f.modelSets) != 0 {
+				t.Fatalf("steered thread with unhealthy journal: %d", len(f.modelSets))
+			}
+		})
+	})
+
+	t.Run("repeated non-auth failure warns once and clears on success or removal", func(t *testing.T) {
+		logs := captureLogs(t)
+		f := newFixture(t)
+		f.settings = `{"defaultModelSelection":{"instanceId":"b","model":"default"},"fallbackModelSelection":{"instanceId":"c","model":"default"}}`
+		f.modelSetFail = 2
+		tOne := `{"id":"t-one","latestRunId":"r1","providerInstanceId":"a","status":"completed","modelSelection":{"instanceId":"a","model":"gemini-x"}}`
+		f.start()
+		f.snapshot(historical, tOne)
+		receive(t, f.reads)
+		receive(t, f.modelSets)
+
+		waitLogCount := func(want int) {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for strings.Count(logs.String(), `msg="thread steering failed"`) < want {
+				select {
+				case <-deadline:
+					t.Fatalf("expected %d thread steering failed warnings, got logs:\n%s", want, logs.String())
+				default:
+					runtime.Gosched()
+				}
+			}
+		}
+
+		waitLogCount(1)
+
+		close(f.tick)
+		f.tick = receive(t, f.delays).resume
+		receive(t, f.reads)
+		receive(t, f.modelSets)
+
+		close(f.tick)
+		f.tick = receive(t, f.delays).resume
+		receive(t, f.reads)
+		receive(t, f.modelSets)
+
+		if got := strings.Count(logs.String(), `msg="thread steering failed"`); got != 1 {
+			t.Fatalf("expected suppressed second failure to keep warning count 1, got %d:\n%s", got, logs.String())
+		}
+
+		f.mu.Lock()
+		f.modelSetFail = 1
+		f.mu.Unlock()
+		close(f.tick)
+		f.tick = receive(t, f.delays).resume
+		receive(t, f.reads)
+		receive(t, f.modelSets)
+		waitLogCount(2)
+
+		f.chunk(`{"kind":"thread.removed","threadId":"t-one","sequence":2}`)
+		f.threadUpdated(3, tOne)
+		f.mu.Lock()
+		f.modelSetFail = 1
+		f.mu.Unlock()
+		deadline := time.After(5 * time.Second)
+		for len(f.modelSets) == 0 {
+			select {
+			case <-deadline:
+				t.Fatal("restored thread was never steered")
+			default:
+			}
+			close(f.tick)
+			f.tick = receive(t, f.delays).resume
+			receive(t, f.reads)
+		}
+		waitLogCount(3)
+
+		out := logs.String()
+		for _, secret := range []string{secrets, "sentinel-text", "@sentinel.test", "gemini-x"} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("leaked %q in thread steering warning log:\n%s", secret, out)
+			}
+		}
+	})
 }
