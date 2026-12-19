@@ -1157,7 +1157,7 @@ func TestScheduledTaskSteering(t *testing.T) {
 	taskSharedFresh := `{"id":"task-shared-fresh","title":"SF","prompt":"p","enabled":true,"threadId":"t-shared","threadMode":"fresh_session","schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"b","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
 	taskSharedContinue := `{"id":"task-shared-continue","title":"SC","prompt":"p","enabled":true,"threadId":"t-shared","schedule":{"type":"interval","everyMs":60000},"modelSelection":{"instanceId":"b","model":"gemini-x"},"createdAt":"1","updatedAt":"1"}`
 
-	f.taskChunk(streamID, taskWebhook, taskOnce, taskDisabled, taskNonPool, taskNoopBusy, taskLegacy, taskSharedFresh, taskSharedContinue)
+	f.taskChunk(streamID, taskWebhook, taskDisabled, taskNonPool, taskNoopBusy, taskLegacy, taskSharedFresh, taskSharedContinue, taskOnce)
 
 	receive(t, f.reads)
 	upsert1 := ojson.ParseBytes(receive(t, f.taskUpserts))

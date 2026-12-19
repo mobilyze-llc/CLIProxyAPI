@@ -64,7 +64,7 @@ func (s *session) steer() {
 		case <-s.steering:
 			s.mu.Lock()
 			tasksDenied := s.tasksDenied
-			hasTasks := len(s.tasks) > 0
+			rawTasks := slices.Clone(s.tasks)
 			resub := s.tasksResub && !tasksDenied
 			if resub {
 				s.tasksResub = false
@@ -86,7 +86,7 @@ func (s *session) steer() {
 					logrus.WithFields(logrus.Fields{"host": s.Name, "error": err.Error()}).Warn("scheduled task resubscribe failed")
 				}
 			}
-			if s.settingsDenied && (tasksDenied || !hasTasks) {
+			if s.settingsDenied && (tasksDenied || len(rawTasks) == 0) {
 				continue
 			}
 			rank, ok := s.rankPool()
@@ -107,8 +107,8 @@ func (s *session) steer() {
 			s.mu.Lock()
 			tasksDenied = s.tasksDenied
 			s.mu.Unlock()
-			if !tasksDenied {
-				s.steerTasks(rank)
+			if !tasksDenied && len(rawTasks) > 0 {
+				s.steerTasks(rank, rawTasks)
 			}
 		}
 	}
@@ -282,13 +282,7 @@ func (s *session) canSteerBoundThreadLocked(threadID string, configured map[stri
 	return r, true
 }
 
-func (s *session) steerTasks(rank steeringRank) {
-	s.mu.Lock()
-	rawTasks := slices.Clone(s.tasks)
-	s.mu.Unlock()
-	if len(rawTasks) == 0 {
-		return
-	}
+func (s *session) steerTasks(rank steeringRank, rawTasks []json.RawMessage) {
 	steeredThreads := map[string]bool{}
 	for _, raw := range rawTasks {
 		task, ok := parseTask(raw)
